@@ -2,6 +2,13 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $env:TMP = $env:TEMP = "$root\temp"
 $stage = 'initialization'
+function Wait-FixtureSignal([string]$Flag) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path "$root\bin\$Flag")) {
+        if ($clock.Elapsed.TotalSeconds -gt 10) { throw 'Fixture signal timeout' }
+        Start-Sleep -Milliseconds 100
+    }
+}
 function Invoke-FixtureRpc([string]$Method,[hashtable]$Body, [int]$ExpectedError = 0) {
     $msg = @{jsonrpc='2.0';id=1;method=$Method;params=$Body} | ConvertTo-Json -Compress -Depth 8
     $proc.StandardInput.WriteLine($msg)
@@ -22,6 +29,15 @@ try {
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $reject = @{overlap='Invalid configuration at modules.common.read_roots';alias='AUDIT_UNAVAILABLE';unprotected='AUDIT_UNAVAILABLE';invalid='Invalid configuration at line'}
+    foreach ($variant in $reject.Keys) {
+        $stage = "startup rejection ($variant)"
+        $start.Arguments = "$root\$variant.toml"
+        $proc = [Diagnostics.Process]::Start($start)
+        $proc.StandardInput.Close()
+        if (-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 1 -or $proc.StandardOutput.ReadToEnd()) { throw 'Unsafe startup' }
+        if (-not $proc.StandardError.ReadToEnd().Contains($reject[$variant])) { throw 'Unexpected startup error' }
+    }
     foreach ($variant in @('config','disabled','none','x11','auto')) {
         $start.Arguments = "$root\$variant.toml"
         $proc = [Diagnostics.Process]::Start($start)
@@ -46,6 +62,29 @@ try {
         if (-not $live) { $null = Invoke-FixtureRpc 'tools/call' @{name=$capture;arguments=@{task_id=$id}} -32601 }
         if ($variant -eq 'disabled') {
             $null = Invoke-FixtureRpc 'tools/call' @{name='common__filesystem__file__read';arguments=@{task_id=$id;path='bom.txt'}} -32601
+        }
+        if ($variant -eq 'config' -or $variant -eq 'none') {
+            $stage = "queue lifecycle ($variant)"
+            $queued = (Invoke-FixtureRpc 'tools/call' @{name='task_create';arguments=@{}}).structuredContent
+            if ($queued.state -ne 'queued') { throw 'Queue rejected' }
+            $cancel = Invoke-FixtureRpc 'tools/call' @{name='task_cancel';arguments=@{task_id=$queued.task_id}}
+            if ($cancel.structuredContent.state -ne 'cancelled') { throw 'Cancellation failed' }
+            $queued = (Invoke-FixtureRpc 'tools/call' @{name='task_create';arguments=@{}}).structuredContent
+            Start-Sleep -Milliseconds 1350
+            $expired = Invoke-FixtureRpc 'tools/call' @{name='task_status';arguments=@{task_id=$queued.task_id}}
+            if ($expired.structuredContent.state -ne 'expired') { throw 'Expiry failed' }
+            $deny = Invoke-FixtureRpc 'tools/call' @{name='common__filesystem__file__read';arguments=@{task_id=$id;path="$root\logs\audit.log"}}
+            if ($deny.structuredContent.code -ne 'PATH_DENIED') { throw 'Log access' }
+            [IO.File]::WriteAllText("$root\temp\correlation",$deny.structuredContent.request_id)
+        }
+        if ($variant -eq 'config') {
+            $stage = 'live outage'
+            [IO.File]::WriteAllText("$root\temp\pause",'')
+            Wait-FixtureSignal 'paused'
+            $fault = Invoke-FixtureRpc 'tools/call' @{name='common__filesystem__file__read';arguments=@{task_id=$id;path='bom.txt'}}
+            if ($fault.structuredContent.code -ne 'AUDIT_UNAVAILABLE') { throw 'Unsafe dispatch' }
+            [IO.File]::WriteAllText("$root\temp\resume",'')
+            Wait-FixtureSignal 'resumed'
         }
         $stage = 'file checks'
         if ($variant -ne 'disabled') {

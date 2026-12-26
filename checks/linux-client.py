@@ -105,3 +105,34 @@ with session("disabled.toml") as (tools, call):
     assert tools == management
     assert call(read)["error"] == call("delete_logs")["error"]
 print("Allowlist switching, redaction, expiry, cancellation and audit recovery passed.")
+
+# Keep the same inode through a real size alert, task cleanup and restart.
+system_log = root / "logs/system.log"
+logs = root / "logs"
+identity = (logs.stat().st_ino, system_log.stat().st_ino)
+header = admin("cat", system_log)
+# Pad a real JSON record with JSON whitespace before its newline.
+with subprocess.Popen(["sudo", "-n", "tee", "-a", system_log], stdin=subprocess.PIPE,
+                      stdout=subprocess.DEVNULL) as writer:
+    writer.communicate(header.splitlines()[0] + b" " * 1_048_576 + b"\n")
+    assert writer.returncode == 0
+before = admin("cat", system_log)
+for _ in range(2):
+    with session("rotation.toml") as (tools, call):
+        a = call("task_create")["result"]["structuredContent"]["task_id"]
+        assert call("task_finish", task_id=a)["result"]["structuredContent"]["state"] == "completed"
+    after = admin("cat", system_log)
+    assert after.startswith(before)
+    events = [json.loads(x)["event"] for x in after[len(before):].splitlines()]
+    assert events.count("ROTATION_DUE") == 1 and events[-1] == "SHUTDOWN"
+    assert (logs.stat().st_ino, system_log.stat().st_ino) == identity
+    before = after
+
+for config, reason in [("overlap", "Invalid configuration at modules.common.read_roots"),
+                       ("alias", "AUDIT_UNAVAILABLE"), ("unprotected", "AUDIT_UNAVAILABLE")]:
+    proc = subprocess.run([server, root / (config+".toml")], input="",
+                          text=True, capture_output=True, timeout=10)
+    assert proc.returncode == 1 and not proc.stdout and reason in proc.stderr
+assert not list((root / "unprotected").iterdir())
+assert logs.stat().st_ino == identity[0]
+print("Linux rotation due, restart, alias, overlap and unprotected startup verified.")

@@ -74,4 +74,11 @@ for level in trace error; do
         sudo tee "$root/$level.toml" >/dev/null
 done
 sed 's/enabled = true/enabled = false/' "$root/config.toml" | sudo tee "$root/disabled.toml" >/dev/null
-python3 checks/linux-client.py "$root"
+sudo ln -s "$root/logs" "$root/alias"
+sudo install -d -m 0775 "$root/unprotected"
+sed 's/max_file_size_mb = 100/max_file_size_mb = 1/' "$root/config.toml" | sudo tee "$root/rotation.toml" >/dev/null
+sed 's@/input@/logs@' "$root/config.toml" | sudo tee "$root/overlap.toml" >/dev/null
+for variant in alias unprotected; do
+    sed "s@/logs@/$variant@" "$root/config.toml" | sudo tee "$root/$variant.toml" >/dev/null
+done
+python3 checks/linux-client.py "$root" "$root"

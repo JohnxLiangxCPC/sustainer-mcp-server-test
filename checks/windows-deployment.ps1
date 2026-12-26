@@ -37,11 +37,27 @@ try {
         New-Item -ItemType File -Path $file | Out-Null
         Set-FixtureAcl $file '(AD,RA,RC,S)'
     }
-    $cfg = (Get-Content -Raw examples/windows.toml).Replace('C:\Fixture',$root).Replace('1048576','6').Replace(', "desktop.screen.capture"','')
-    [IO.File]::WriteAllText("$root\config.toml", $cfg)
+    $directoryId = (fsutil file queryfileid "$root\logs")
+    if ($LASTEXITCODE -ne 0 -or -not $directoryId) { throw 'Missing directory identity' }
+    $prefix = '{"request_id":"fixture","event":"FIXTURE"}' + (' ' * 1048576) + [char]10
+    [IO.File]::AppendAllText("$root\logs\system.log", $prefix)
+    $cfg = (Get-Content -Raw examples/windows.toml).Replace('C:\Fixture',$root).Replace('1048576','6').Replace('max_file_size_mb = 100','max_file_size_mb = 1').Replace('queue_timeout_secs = 120','queue_timeout_secs = 1').Replace(', "desktop.screen.capture"','')
+    New-Item -ItemType Junction -Path "$root\alias" -Target "$root\logs" | Out-Null
+    $denied = @{
+        overlap = $cfg.Replace('\Input','\LoGs')
+        unprotected = $cfg.Replace('\logs','\temp')
+        alias = $cfg.Replace('\logs','\alias')
+        invalid = $cfg.Replace('backend = "auto"','backend = "unknown"')
+    }
+    foreach ($variant in $denied.Keys) {
+        [IO.File]::WriteAllText("$root\$variant.toml",$denied[$variant])
+        Set-FixtureAcl "$root\$variant.toml" '(R)'
+    }
+    [IO.File]::WriteAllText("$root\config.toml", $cfg.Replace('level = "info"','level = "trace"'))
     Set-FixtureAcl "$root\config.toml" '(R)'
     foreach ($variant in @('none', 'disabled', 'x11', 'auto')) {
         $copy = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "desktop.screen.capture"')
+        $copy = $copy.Replace('level = "info"','level = "error"')
         if ($variant -eq 'disabled') {
             $copy = $copy.Replace('enabled = true','enabled = false')
         } else {
@@ -67,13 +83,42 @@ try {
     Copy-Item checks\windows-client.ps1 "$root\bin\client.ps1"
     $credential = [PSCredential]::new("$env:COMPUTERNAME\$name",$secret)
     $worker = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -WorkingDirectory "$root\bin" -ArgumentList @('-NoProfile','-NonInteractive','-File',"$root\bin\client.ps1") -PassThru
-    if (-not $worker.WaitForExit(45000)) { throw 'Service fixture timed out' }
+    # Admin fixtures respond only to fixed flags. No worker data is executed.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $step = 0
+    try {
+        while (-not $worker.WaitForExit(100) -and $clock.Elapsed.TotalSeconds -lt 60) {
+            if ($step -eq 0 -and (Test-Path "$root\temp\pause")) {
+                Set-FixtureAcl "$root\logs\audit.log" '(RA,RC,S)'
+                New-Item -ItemType File -Path "$root\bin\paused" | Out-Null
+                $step = 1
+            }
+            if ($step -eq 1 -and (Test-Path "$root\temp\resume")) {
+                Set-FixtureAcl "$root\logs\audit.log" '(AD,RA,RC,S)'
+                New-Item -ItemType File -Path "$root\bin\resumed" | Out-Null
+                $step = 2
+            }
+        }
+    } finally {
+        if ($step -eq 1) { Set-FixtureAcl "$root\logs\audit.log" '(AD,RA,RC,S)' }
+    }
+    if (-not $worker.WaitForExit(1000)) { throw 'Service fixture timed out' }
     if (Test-Path "$root\temp\denials") { Get-Content "$root\temp\denials" }
     if (Test-Path "$root\temp\status") { Get-Content "$root\temp\status" }
     if ($worker.ExitCode -ne 0) { throw 'Isolated service check failed' }
+    foreach ($path in @('Input','logs','temp','bin')) {
+        if (Get-ChildItem "$root\$path" -File -Filter '*.png' -Recurse) { throw 'Image persisted' }
+    }
+    if ($step -ne 2) { throw 'Missing live fault injection' }
+    if ($directoryId -ne (fsutil file queryfileid "$root\logs")) { throw 'Log directory changed' }
+    if (-not [IO.File]::ReadAllText("$root\logs\system.log").StartsWith($prefix)) { throw 'Prefix changed' }
+    $request = [IO.File]::ReadAllText("$root\temp\correlation")
+    if (-not $request) { throw 'Missing request' }
     foreach ($stream in @('system','tool','audit','error')) {
         $lines = Get-Content "$root\logs\$stream.log"
-        if (-not $lines) { throw 'Empty stream' }
+        if (-not $lines -or -not ($lines -match 'RECOVERY')) { throw 'Missing recovery event' }
+        if ($stream -ne 'system' -and -not ($lines -match [regex]::Escape($request))) { throw 'Request correlation failed' }
+        if ($stream -eq 'system' -and (@($lines -match 'ROTATION_DUE').Count -lt 5 -or -not ($lines -match 'expired') -or -not ($lines -match 'cancelled'))) { throw 'Missing lifecycle event' }
         foreach ($line in $lines) {
             $event = ConvertFrom-Json $line
             if (-not $event.request_id -or $line -match 'synthetic-marker|iVBORw0KGgo|R1,10k|bom\.txt|outside-link|C:\\') {throw 'Journal contract failed'}
@@ -85,6 +130,7 @@ try {
     if (-not (Select-String -Path "$root\logs\system.log" -Quiet -SimpleMatch 'PLATFORM_UNSUPPORTED')) {
         throw 'Missing platform warning'
     }
+    Write-Output 'Windows rotation, cancellation, expiry, correlation, recovery and rejected startup verified.'
     Write-Output 'Windows protected service, five policies, six OS denials and all four streams verified.'
 } finally {
     Remove-LocalUser -SID $account.SID
