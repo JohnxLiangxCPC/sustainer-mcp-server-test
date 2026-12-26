@@ -99,12 +99,14 @@ fn native_input_into_own_edit_control() {
     assert_eq!(
         handle.act(
             &fresh,
-            &Action::Keys(vec!["ctrl".into(), "a".into()], 0),
+            &Action::Keys(vec!["shift".into(), "home".into()], 0),
             &|| false
         ),
         Ok(4)
     );
     pump();
+    // EM_GETSEL returns packed start/end for this short test string.
+    assert_eq!(unsafe { SendMessageW(hwnd, 0x00b0, 0, 0) }, 2 << 16);
     handle
         .act(&fresh, &Action::Keys(vec!["backspace".into()], 0), &|| {
             false
