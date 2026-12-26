@@ -303,3 +303,85 @@ mod delivery {
         assert!(Logger::from_source(settings, Box::new(admin)).is_err());
     }
 }
+
+#[cfg(test)]
+mod deployment {
+    use super::*;
+    use crate::protection::Identity;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::{fs::File, path::PathBuf};
+
+    struct Storage {
+        tree: Tree,
+        full: Arc<AtomicBool>,
+    }
+
+    impl Source for Storage {
+        fn verify(&self) -> Result<()> {
+            self.tree.verify()
+        }
+
+        fn file(&self, name: &str) -> Result<(File, Identity)> {
+            if name == "audit.log" && self.full.load(Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+            }
+            self.tree.file(name)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated, protected logs and shadow siblings under the service identity"]
+    fn deployed_identity_date_and_storage_faults() {
+        harden_identity().unwrap();
+        let fixture = PathBuf::from(std::env::var_os("SUSTAINER_TEST_LOG_ROOT").unwrap());
+        assert_eq!(fixture.file_name().unwrap(), "logs");
+        let shadow = fixture.with_file_name("shadow");
+        let mut tree = Tree::new(fixture.clone()).unwrap();
+        let other = Tree::new(shadow).unwrap();
+        let original = Tree::new(fixture.clone()).unwrap();
+        let before = other.file("audit.log").unwrap().0.metadata().unwrap().len();
+
+        tree.check_substitution(&other);
+
+        let today = time::OffsetDateTime::now_utc().date();
+        let tomorrow = today.next_day().unwrap();
+        let mut sink = Sink::open(&tree, "system.log", today).unwrap();
+        assert_eq!(
+            sink.refresh(&tree, tomorrow, u64::MAX).unwrap(),
+            Some(Event::RotationDue)
+        );
+        assert_eq!(sink.refresh(&tree, tomorrow, u64::MAX).unwrap(), None);
+        drop(sink);
+
+        let full = Arc::new(AtomicBool::new(false));
+        let service = Logger::from_source(
+            Settings {
+                directory: fixture,
+                device_id: "TEST".into(),
+                max_bytes: u64::MAX,
+                level: Level::Error,
+                modules: Default::default(),
+                stderr: false,
+            },
+            Box::new(Storage {
+                tree,
+                full: full.clone(),
+            }),
+        )
+        .unwrap();
+        let attempt = || service.record(Stream::Audit, Record::new(Event::PreExecution));
+        full.store(true, Ordering::SeqCst);
+        assert!(attempt().is_err());
+        full.store(false, Ordering::SeqCst);
+        attempt().unwrap();
+        service.shutdown().unwrap();
+        original.verify().unwrap();
+        assert_eq!(
+            other.file("audit.log").unwrap().0.metadata().unwrap().len(),
+            before
+        );
+    }
+}

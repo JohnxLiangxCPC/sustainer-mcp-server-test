@@ -37,6 +37,10 @@ try {
         New-Item -ItemType File -Path $file | Out-Null
         Set-FixtureAcl $file '(AD,RA,RC,S)'
     }
+    New-Item -ItemType Directory "$root\shadow" | Out-Null
+    Set-FixtureAcl "$root\shadow" '(RX)'
+    New-Item -ItemType File "$root\shadow\audit.log" | Out-Null
+    Set-FixtureAcl "$root\shadow\audit.log" '(AD,RA,RC,S)'
     $directoryId = (fsutil file queryfileid "$root\logs")
     if ($LASTEXITCODE -ne 0 -or -not $directoryId) { throw 'Missing directory identity' }
     $prefix = '{"request_id":"fixture","event":"FIXTURE"}' + (' ' * 1048576) + [char]10
@@ -79,6 +83,14 @@ try {
     Copy-Item target\debug\sustainer-mcp-server.exe "$root\bin\service.exe"
     rustc +stable --edition 2024 checks/windows-denials.rs -o "$root\bin\denials.exe"
     if ($LASTEXITCODE -ne 0) { throw 'Failed to compile ACL fixture' }
+    $build = cargo +stable test --locked --no-run --message-format=json -p mcp-logging -p mcp-router
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture compilation failed' }
+    foreach ($json in $build) {
+        $item = ConvertFrom-Json $json
+        if ($item.reason -eq 'compiler-artifact' -and $item.profile.test -and $item.executable -and $item.target.name -in @('mcp_logging','dispatch')) {
+            Copy-Item $item.executable "$root\bin\$($item.target.name).exe"
+        }
+    }
     Copy-Item checks\pattern.ps1 "$root\bin\pattern.ps1"
     Copy-Item checks\windows-client.ps1 "$root\bin\client.ps1"
     $credential = [PSCredential]::new("$env:COMPUTERNAME\$name",$secret)
@@ -130,6 +142,8 @@ try {
     if (-not (Select-String -Path "$root\logs\system.log" -Quiet -SimpleMatch 'PLATFORM_UNSUPPORTED')) {
         throw 'Missing platform warning'
     }
+    if ((Get-Item "$root\shadow\audit.log").Length -ne 0) { throw 'Unexpected shadow write' }
+    Write-Output 'Protected identity, date, storage and terminal simulations verified.'
     Write-Output 'Windows rotation, cancellation, expiry, correlation, recovery and rejected startup verified.'
     Write-Output 'Windows protected service, five policies, six OS denials and all four streams verified.'
 } finally {

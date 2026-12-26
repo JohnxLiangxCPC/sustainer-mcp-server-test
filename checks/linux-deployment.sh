@@ -82,3 +82,12 @@ for variant in alias unprotected; do
     sed "s@/logs@/$variant@" "$root/config.toml" | sudo tee "$root/$variant.toml" >/dev/null
 done
 python3 checks/linux-client.py "$root" "$root"
+
+sudo install -d -m 0755 "$root/shadow"
+sudo install -o root -g "$group" -m 0620 /dev/null "$root/shadow/audit.log"
+sudo chattr +a "$root/shadow/audit.log"
+export SUSTAINER_TEST_LOG_ROOT="$root/logs"
+cargo test --locked -p mcp-logging deployed_identity_date_and_storage_faults -- --ignored
+test ! -s "$root/shadow/audit.log"
+test "$before" = "$(stat -Lc '%d:%i' "$root/logs")"
+echo 'Protected identity, date and storage simulations verified.'

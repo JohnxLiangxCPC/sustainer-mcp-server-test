@@ -107,3 +107,17 @@ impl Source for Tree {
         Ok(opened)
     }
 }
+
+#[cfg(test)]
+impl Tree {
+    pub(crate) fn check_substitution(&mut self, shadow: &Tree) {
+        // Simulate a different, fully protected tree resolving at the pinned
+        // location. Neither directory is moved or replaced on disk.
+        assert!(self.id != shadow.id);
+        let original = std::mem::replace(&mut self.path, shadow.path.clone());
+        assert!(self.verify().is_err());
+        assert!(self.file("audit.log").is_err());
+        self.path = original;
+        self.verify().unwrap();
+    }
+}

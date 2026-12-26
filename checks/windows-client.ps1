@@ -130,6 +130,12 @@ try {
         if (-not $proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {throw 'Shutdown failed'}
         if ($proc.StandardOutput.ReadToEnd() -or $proc.StandardError.ReadToEnd() -match 'synthetic-marker|iVBORw0KGgo|R1,10k|bom\.txt|outside-link|C:\\') {throw 'Stream contract failed'}
     }
+    $stage = 'protected storage and terminal simulations'
+    $env:SUSTAINER_TEST_LOG_ROOT = "$root\logs"
+    $storage = & "$PSScriptRoot\mcp_logging.exe" --ignored deployed_identity_date_and_storage_faults
+    if ($LASTEXITCODE -ne 0 -or -not ($storage -match '1 passed')) { throw 'Deployment verification failed' }
+    $terminal = & "$PSScriptRoot\dispatch.exe" audit_failure_stops_dispatch_and_terminal_failure_preserves_result
+    if ($LASTEXITCODE -ne 0 -or -not ($terminal -match '1 passed')) { throw 'Terminal verification failed' }
     $summary = if ($checked) {'MCP image decoded and four colors verified.'} else {'No interactive service session. Image check skipped.'}
     Set-Content -Path "$root\temp\status" -Value "Windows deployment checks passed. $summary"
 } catch {
