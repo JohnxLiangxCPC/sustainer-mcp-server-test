@@ -37,7 +37,19 @@ impl Shell {
             let sys = PathBuf::from(std::env::var_os("SystemRoot").ok_or(ProgramFailed)?)
                 .join("System32");
             path.push(sys.clone());
-            if matches!(name, "powershell" | "pwsh") {
+            if matches!(
+                name,
+                "powershell"
+                    | "stock"
+                    | "string"
+                    | "buffer"
+                    | "direct"
+                    | "location"
+                    | "host"
+                    | "native"
+                    | "expr"
+                    | "pwsh"
+            ) {
                 // env_clear also removes the PowerShell installation search paths.
                 // Limit auto-loading to modules shipped next to the approved shell.
                 let home = program.executable.parent().ok_or(ProgramFailed)?;
@@ -63,7 +75,8 @@ impl Shell {
             "cmd" => &["/d", "/q", "/v:off"],
             // -Command - may defer compound statements until EOF. Own the
             // line loop and dot-source each complete frame in the same scope.
-            "powershell" | "pwsh" => &[
+            "powershell" | "stock" | "string" | "buffer" | "direct" | "location" | "host"
+            | "native" | "expr" | "pwsh" => &[
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
@@ -138,7 +151,8 @@ impl Shell {
                     "@echo {start}\r\n@echo {start} 1>&2\r\n{script}\r\n@echo {end}%errorlevel%\r\n@echo {end}0 1>&2\r\n"
                 )
             }
-            "powershell" | "pwsh" => {
+            "powershell" | "stock" | "string" | "buffer" | "direct" | "location" | "host"
+            | "native" | "expr" | "pwsh" => {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 let enc = STANDARD.encode(script);
                 format!(
@@ -151,6 +165,18 @@ impl Shell {
                     "printf '{start}\\n'; printf '{start}\\n' >&2; eval '{script}' </dev/null; printf '{end}%s\\n' \"$?\"; printf '{end}0\\n' >&2\n"
                 )
             }
+        };
+        let frame = match name {
+            "string" => frame.replace("WriteLine($_)", "WriteLine([string]$_)"),
+            "buffer" => frame
+                .replace("try { . ", "try { $mcpData = . ")
+                .replace(" | ForEach-Object { [Console]::Out.WriteLine($_) }", "")
+                .replace(
+                    "$mcpOk=$?;",
+                    "$mcpOk=$?; foreach($v in $mcpData){[Console]::Out.WriteLine([string]$v)};",
+                ),
+            "direct" => frame.replace(" | ForEach-Object { [Console]::Out.WriteLine($_) }", ""),
+            _ => frame,
         };
         self.input.try_send(frame).map_err(|_| "closed")?;
         let mut pipes = [Parser::default(), Parser::default()];

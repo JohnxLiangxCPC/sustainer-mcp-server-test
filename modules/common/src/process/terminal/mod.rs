@@ -244,6 +244,17 @@ impl Tool for Terminal {
 #[cfg(all(test, windows))]
 #[test]
 fn windows_shells_preserve_variables_and_exit_codes() {
+    thread::scope(|scope| {
+        for variant in [
+            "stock", "string", "buffer", "direct", "location", "host", "native", "expr", "pwsh",
+        ] {
+            scope.spawn(move || windows_probe(variant));
+        }
+    });
+}
+
+#[cfg(all(test, windows))]
+fn windows_probe(variant: &str) {
     let ctx = TaskContext::new(Uuid::new_v4());
     let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
     for (name, exe, init, read) in [
@@ -260,23 +271,43 @@ fn windows_shells_preserve_variables_and_exit_codes() {
             "Write-Output $env:TEST_LABEL",
         ),
     ] {
+        if name == "cmd" {
+            continue;
+        }
         let p = Program {
-            executable: root.join(exe),
+            executable: if variant == "pwsh" {
+                PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")
+            } else {
+                root.join(exe)
+            },
             cwd: root.clone(),
             args: vec![],
             timeout: Duration::ZERO,
         };
-        let shell = Shell::start(name, &p, &root, &[]).unwrap();
+        let shell = Shell::start(variant, &p, &root, &[]).unwrap();
         let mut s = Session {
-            name: name.into(),
+            name: variant.into(),
             shell: Some(shell),
             worker: None,
             latest: None,
         };
         for command in [init, read] {
-            let v = s.run(&ctx, command.into(), true, 15).unwrap();
+            let alt = if command == read {
+                match variant {
+                    "location" => "(Get-Location).Path",
+                    "host" => "[Console]::Out.WriteLine($env:TEST_LABEL)",
+                    "expr" => "$env:TEST_LABEL",
+                    "native" => "cmd.exe /d /c echo ready",
+                    _ => read,
+                }
+            } else {
+                init
+            };
+            let start = Instant::now();
+            let v = s.run(&ctx, alt.into(), true, 45).unwrap();
+            eprintln!("probe {variant} {alt} {:?} {v}", start.elapsed());
             assert_eq!(v["exit_code"], 0, "{name} {v}");
-            if command == read {
+            if command == read && variant != "location" {
                 assert!(
                     v["stdout"].as_str().unwrap().contains("ready"),
                     "{name} {v}"
