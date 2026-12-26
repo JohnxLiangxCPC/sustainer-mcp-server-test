@@ -57,6 +57,17 @@ timeout_secs = 5
 "@
     [IO.File]::WriteAllText("$root\command.toml", $profiles)
     Set-FixtureAcl "$root\command.toml" '(R)'
+    $automation = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "system.application.launch", "system.application.status", "desktop.screen.observe", "desktop.window.list", "desktop.window.capture", "desktop.mouse.click", "desktop.keyboard.type"') + @"
+
+isolated_desktop = true
+desktop_programs = ['$root\bin\edit.exe']
+
+[modules.common.applications.editor]
+executable = '$root\bin\edit.exe'
+working_directory = '$root\bin'
+"@
+    [IO.File]::WriteAllText("$root\automation.toml", $automation)
+    Set-FixtureAcl "$root\automation.toml" '(R)'
     $denied = @{
         writable = $profiles.Replace("working_directory = 'C:\Windows\System32'", "working_directory = '$root\temp'")
         overlap = $cfg.Replace('\Input','\LoGs')
@@ -94,6 +105,9 @@ timeout_secs = 5
     Copy-Item target\debug\sustainer-mcp-server.exe "$root\bin\service.exe"
     rustc +stable --edition 2024 checks/windows-denials.rs -o "$root\bin\denials.exe"
     if ($LASTEXITCODE -ne 0) { throw 'Failed to compile ACL fixture' }
+    rustc +stable --edition 2024 checks/windows-edit.rs -o "$root\bin\edit.exe"
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compile isolated editor' }
+    Set-FixtureAcl "$root\bin\edit.exe" '(RX)'
     $build = cargo +stable test --locked --no-run --message-format=json -p mcp-logging -p mcp-router
     if ($LASTEXITCODE -ne 0) { throw 'Fixture compilation failed' }
     foreach ($json in $build) {
@@ -154,6 +168,7 @@ timeout_secs = 5
         throw 'Missing platform warning'
     }
     if ((Get-Item "$root\shadow\audit.log").Length -ne 0) { throw 'Unexpected shadow write' }
+    Write-Output 'MCP application launch, window capture, click, replay denial and observed text verified.'
     Write-Output 'Windows trusted command and writable working directory rejection verified.'
     Write-Output 'Protected identity, date, storage and terminal simulations verified.'
     Write-Output 'Windows rotation, cancellation, expiry, correlation, recovery and rejected startup verified.'

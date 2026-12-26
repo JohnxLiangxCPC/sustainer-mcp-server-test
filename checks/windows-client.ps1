@@ -38,7 +38,7 @@ try {
         if (-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 1 -or $proc.StandardOutput.ReadToEnd()) { throw 'Unsafe startup' }
         if (-not $proc.StandardError.ReadToEnd().Contains($reject[$variant])) { throw 'Unexpected startup error' }
     }
-    foreach ($variant in @('config','disabled','none','x11','auto','command')) {
+    foreach ($variant in @('config','disabled','none','x11','auto','command','automation')) {
         $start.Arguments = "$root\$variant.toml"
         $proc = [Diagnostics.Process]::Start($start)
         $null = Invoke-FixtureRpc 'initialize' @{protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='test';version='1'}}
@@ -48,6 +48,7 @@ try {
         $names = @($tools | ForEach-Object { $_.name })
         $expected = if ($variant -eq 'disabled') {4} else {5}
         if ($variant -eq 'command') { $expected += 1 }
+        if ($variant -eq 'automation') { $expected += 7 }
         $capture = 'common__desktop__screen__capture'
         $live = $variant -eq 'auto' -and $names -contains $capture
         if ($live) { $expected += 1 }
@@ -61,6 +62,45 @@ try {
             $stage = 'isolated command profile'
             $cmd = Invoke-FixtureRpc 'tools/call' @{name='common__system__command__run';arguments=@{task_id=$id;profile='check'}}
             if ($cmd.isError -or $cmd.structuredContent.exit_code -ne 0 -or $cmd.structuredContent.stdout.Trim() -ne 'synthetic-marker') { throw 'Command output' }
+        }
+        if ($variant -eq 'automation') {
+            $stage = 'automation application launch'
+            $app = @{task_id=$id;profile='editor'}
+            $a = Invoke-FixtureRpc 'tools/call' @{name='common__system__application__launch';arguments=$app}
+            if (-not $a.structuredContent.started) { throw 'Application was not launched' }
+            $stage = 'physical display geometry'
+            $scene = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__screen__observe';arguments=@{task_id=$id}}
+            if (-not $scene.structuredContent.displays) { throw 'No active display' }
+            $stage = 'isolated focused window'
+            $list = @{name='common__desktop__window__list';arguments=@{task_id=$id}}
+            for ($k=0;$k -lt 40;$k++) {
+                Start-Sleep -Milliseconds 100
+                $windows = (Invoke-FixtureRpc 'tools/call' $list).structuredContent.windows
+                if ($windows.Count -eq 1 -and $windows[0].focused) { break }
+            }
+            if ($windows.Count -ne 1 -or -not $windows[0].focused) {throw 'Missing target'}
+            $w = $windows[0]
+            $stage = 'window capture'
+            $crop = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__window__capture';arguments=@{task_id=$id;window_id=$w.window_id}}
+            if ($crop.content[0].mimeType -ne 'image/png' -or $crop.structuredContent.width -ne $w.bounds.width) {throw 'Crop failed'}
+            $stage = 'physical click'
+            $click = @{name='common__desktop__mouse__click';arguments=@{task_id=$id;window_id=$w.window_id;x=($w.bounds.x + 60);y=($w.bounds.y + 30)}}
+            if ((Invoke-FixtureRpc 'tools/call' $click).structuredContent.accepted_events -ne 3) {throw 'Click failed'}
+            $stage = 'one-use reference'
+            if ((Invoke-FixtureRpc 'tools/call' $click).structuredContent.code -ne 'TARGET_CHANGED') {throw 'Replay accepted'}
+            Start-Sleep -Milliseconds 200
+            $stage = 'type into own editor'
+            $fresh = (Invoke-FixtureRpc 'tools/call' $list).structuredContent.windows[0]
+            if (-not $fresh.focused -or $fresh.window_id -eq $w.window_id) {throw 'Observation failed'}
+            $typed = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__keyboard__type';arguments=@{task_id=$id;window_id=$fresh.window_id;text='synthetic-marker'}}
+            if ($typed.structuredContent.accepted_events -ne 32) { throw 'Text failed' }
+            $stage = 'verify text received by the editor'
+            for ($k=0;$k -lt 40;$k++) {
+                Start-Sleep -Milliseconds 100
+                $state = (Invoke-FixtureRpc 'tools/call' @{name='common__system__application__status';arguments=$app}).structuredContent
+                if ($state.state -eq 'exited') {break}
+            }
+            if ($state.state -ne 'exited' -or $state.exit_code -ne 0) { throw 'Wrong control contents' }
         }
         $stage = 'direct call checks'
         $null = Invoke-FixtureRpc 'tools/call' @{name='delete_logs';arguments=@{password='synthetic-marker'}} -32601
