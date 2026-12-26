@@ -1,0 +1,33 @@
+schema_version = 1
+
+[device]
+id = "WIN-FIXTURE"
+
+[logging]
+directory = 'C:\Fixture\logs'
+level = "info"
+stderr = true
+
+[logging.modules]
+common = "info"
+platform = "warn"
+
+[logging.rotation]
+interval = "daily"
+max_file_size_mb = 100
+
+[platform.desktop]
+backend = "auto"
+
+[scheduler]
+max_concurrent_tasks = 1
+queue_capacity = 16
+queue_timeout_secs = 120
+idle_timeout_secs = 300
+task_timeout_secs = 3600
+
+[modules.common]
+enabled = true
+functions = ["filesystem.file.read", "desktop.screen.capture"]
+read_roots = ['C:\Fixture\Input']
+max_read_bytes = 1048576

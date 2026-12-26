@@ -1,0 +1,10 @@
+[package]
+name = "mcp-config"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml = "1"
+thiserror.workspace = true

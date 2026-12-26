@@ -1,0 +1,10 @@
+[package]
+name = "mcp-registry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+uuid.workspace = true
+thiserror.workspace = true

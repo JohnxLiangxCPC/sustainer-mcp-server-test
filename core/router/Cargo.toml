@@ -1,0 +1,17 @@
+[package]
+name = "mcp-router"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mcp-config.workspace = true
+mcp-registry.workspace = true
+mcp-permission.workspace = true
+mcp-logging.workspace = true
+serde.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

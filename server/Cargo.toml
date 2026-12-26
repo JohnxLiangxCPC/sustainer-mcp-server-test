@@ -1,0 +1,27 @@
+[package]
+name = "sustainer-mcp-server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mcp-config.workspace = true
+mcp-registry.workspace = true
+mcp-permission.workspace = true
+mcp-logging.workspace = true
+mcp-platform.workspace = true
+mcp-router.workspace = true
+mcp-common.workspace = true
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
+tokio = { workspace = true, features = ["io-util","io-std"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures-util = "0.3"
+serde_json.workspace = true
+uuid.workspace = true
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation","Win32_Security","Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile.workspace = true
