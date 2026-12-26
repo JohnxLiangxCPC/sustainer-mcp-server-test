@@ -72,7 +72,7 @@ fn fonts(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = Visuals::light();
     style.visuals.override_text_color = Some(INK);
-    style.visuals.selection.bg_fill = ACCENT;
+    style.visuals.selection.bg_fill = Color32::from_rgb(161, 228, 215);
     style.visuals.text_cursor.stroke.color = ACCENT;
     style.visuals.window_fill = Color32::WHITE;
     style.visuals.extreme_bg_color = Color32::WHITE;
@@ -89,6 +89,29 @@ fn fonts(ctx: &Context) {
     ctx.set_style(style);
 }
 
+// The Linux portal shares Tokio with the tray. Poll it inside an actual
+// runtime even though the eframe event loop itself is synchronous.
+#[cfg(target_os = "linux")]
+fn browse() -> Option<PathBuf> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime.block_on(async {
+        rfd::AsyncFileDialog::new()
+            .add_filter("TOML", &["toml"])
+            .pick_file()
+            .await
+            .map(|f| f.path().to_owned())
+    })
+}
+#[cfg(windows)]
+fn browse() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("TOML", &["toml"])
+        .pick_file()
+}
+
 enum Prompt {
     Save,
     Close,
@@ -97,6 +120,8 @@ enum Prompt {
 struct Settings {
     editor: Option<Editor>,
     path: PathBuf,
+    selection: String,
+    browse_hint: bool,
     page: usize,
     group: usize,
     query: String,
@@ -127,12 +152,9 @@ impl Settings {
         self.editor.as_ref().is_some_and(Editor::dirty)
     }
     fn choose(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("TOML", &["toml"])
-            .pick_file()
-        {
-            self.load(&p)
-        }
+        self.selection = self.path.display().to_string();
+        self.browse_hint = false;
+        self.prompt = Some(Prompt::Open);
     }
     fn report(&mut self, r: Result<(), String>, success: &str) {
         self.error = r.is_err();
@@ -153,9 +175,13 @@ impl Settings {
                 "確認儲存",
             ),
             Prompt::Open => (
-                "捨棄未儲存的變更？",
-                "開啟其他設定檔會捨棄目前的編輯內容。",
-                "選擇檔案",
+                "開啟工作站設定",
+                if self.dirty() {
+                    "開啟成功後會捨棄目前未儲存的變更。"
+                } else {
+                    "請輸入 TOML 檔案路徑，或按「瀏覽」選取檔案。"
+                },
+                "開啟檔案",
             ),
             Prompt::Close => (
                 "關閉設定工具？",
@@ -169,11 +195,32 @@ impl Settings {
             ui.add_space(10.);
             ui.heading(heading);
             ui.label(detail);
-            ui.label(
-                RichText::new(self.path.display().to_string())
-                    .size(12.)
-                    .color(MUTED),
-            );
+            if matches!(prompt, Prompt::Open) {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.selection)
+                            .desired_width(335.)
+                            .margin(Margin::symmetric(7, 7)),
+                    );
+                    if button(ui, "瀏覽", false) {
+                        if let Some(p) = browse() {
+                            self.selection = p.display().to_string();
+                            self.browse_hint = false;
+                        } else {
+                            self.browse_hint = true;
+                        }
+                    }
+                });
+                if self.browse_hint {
+                    ui.colored_label(MUTED, "尚未選取檔案。若無法瀏覽，請直接輸入檔案路徑。");
+                }
+            } else {
+                ui.label(
+                    RichText::new(self.path.display().to_string())
+                        .size(12.)
+                        .color(MUTED),
+                );
+            }
             ui.add_space(10.);
             ui.horizontal(|ui| {
                 if button(ui, "取消", false) {
@@ -190,7 +237,7 @@ impl Settings {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close)
                 }
-                Prompt::Open => self.choose(),
+                Prompt::Open => self.load(&PathBuf::from(&self.selection)),
                 Prompt::Save => {
                     if let Some(editor) = &mut self.editor {
                         let r = editor.save();
@@ -221,11 +268,7 @@ impl eframe::App for Settings {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, "開啟設定檔", false) {
-                            if self.dirty() {
-                                self.prompt = Some(Prompt::Open)
-                            } else {
-                                self.choose()
-                            }
+                            self.choose()
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let file = self.path.file_name().unwrap_or_default().to_string_lossy();
@@ -329,6 +372,8 @@ fn main() -> eframe::Result {
             let mut app = Settings {
                 editor: None,
                 path: p.clone(),
+                selection: String::new(),
+                browse_hint: false,
                 page: 0,
                 group: 0,
                 query: String::new(),

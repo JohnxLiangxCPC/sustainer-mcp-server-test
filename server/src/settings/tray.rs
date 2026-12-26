@@ -220,7 +220,7 @@ mod native {
         }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
             let mut bytes = crate::icon().rgba;
-            for p in bytes.chunks_exact_mut(4) {
+            for p in bytes.as_chunks_mut::<4>().0 {
                 p.rotate_right(1)
             }
             vec![ksni::Icon {

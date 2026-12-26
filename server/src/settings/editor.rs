@@ -521,6 +521,35 @@ args = ["--example"]
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "# changed")
     }
     #[test]
+    fn disabling_common_retains_permissions_and_honors_read_requirements_on_reenable() {
+        let (_dir, path) = fixture();
+        let mut e = Editor::load(&path).unwrap();
+        e.draft.common = false;
+        e.draft.roots.clear();
+        e.save().unwrap();
+        let mut e = Editor::load(&path).unwrap();
+        assert!(!e.draft.common);
+        assert!(e.draft.functions.contains(READ));
+        e.draft.common = true;
+        assert!(e.save().is_err());
+        e.reset();
+        assert!(!e.dirty());
+        assert!(!e.draft.common);
+    }
+    #[test]
+    fn an_exclusive_lock_blocks_another_writer() {
+        let (_dir, path) = fixture();
+        let mut e = Editor::load(&path).unwrap();
+        let held = checked_open(&path, true).unwrap();
+        held.try_lock().unwrap();
+        e.draft.device = "new-id".into();
+        assert!(e.save().is_err());
+        drop(held);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), e.source);
+        e.save().unwrap();
+        assert_eq!(Editor::load(&path).unwrap().draft.device, "new-id");
+    }
+    #[test]
     fn refuses_log_tree_and_hard_links() {
         let (d, p) = fixture();
         let log = d.path().join("logs");

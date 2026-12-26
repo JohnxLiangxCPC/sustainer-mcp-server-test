@@ -402,25 +402,21 @@ pub fn permissions(ui: &mut Ui, f: &mut Form, query: &mut String, group: &mut us
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     toggle(ui, &mut selected, name);
                                     ui.add_space(5.);
-                                    Frame::new()
-                                        .fill(if risk {
-                                            Color32::from_rgb(254, 243, 221)
-                                        } else {
-                                            MINT
-                                        })
-                                        .corner_radius(5)
-                                        .inner_margin(Margin::symmetric(8, 3))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(if risk {
-                                                    "可操作"
-                                                } else {
-                                                    "唯讀"
-                                                })
-                                                .size(12.)
-                                                .color(if risk { AMBER } else { ACCENT }),
-                                            );
-                                        });
+                                    let (badge, _) =
+                                        ui.allocate_exact_size(vec2(60., 24.), Sense::hover());
+                                    let (text, fg, bg) = if risk {
+                                        ("可操作", AMBER, Color32::from_rgb(254, 243, 221))
+                                    } else {
+                                        ("唯讀", ACCENT, MINT)
+                                    };
+                                    ui.painter().rect_filled(badge, 6, bg);
+                                    ui.painter().text(
+                                        badge.center(),
+                                        Align2::CENTER_CENTER,
+                                        text,
+                                        FontId::proportional(12.),
+                                        fg,
+                                    );
                                 });
                             });
                         });
