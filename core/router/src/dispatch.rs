@@ -67,6 +67,11 @@ enum Operation {
 impl Router {
     pub fn new(cfg: &Config, registry: &ToolRegistry, journal: Arc<dyn Journal>) -> Result<Self> {
         let policy = Policy::build(cfg, registry)?;
+        #[cfg(windows)]
+        for profile in policy.installations() {
+            mcp_logging::check_installation(&profile.executable, &profile.cwd)
+                .map_err(|_| ToolError::PathDenied)?;
+        }
         let router = Self {
             policy,
             runtime: Mutex::new(Runtime {
@@ -147,6 +152,11 @@ impl Router {
         }
         r.task_id = Some(id);
         let validated = self.policy.authorize(req)?;
+        #[cfg(windows)]
+        if let ValidatedArgs::Program { profile, .. } = &validated {
+            mcp_logging::check_installation(&profile.executable, &profile.cwd)
+                .map_err(|_| ToolError::PathDenied)?;
+        }
         Ok(Operation::Call(tool, id, validated))
     }
 

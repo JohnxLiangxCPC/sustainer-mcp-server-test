@@ -330,7 +330,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mcp-config",
- "mcp-logging",
  "mcp-registry",
  "tempfile",
  "windows-sys",

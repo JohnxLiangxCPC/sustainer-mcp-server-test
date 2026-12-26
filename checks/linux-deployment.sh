@@ -22,17 +22,13 @@ before=$(stat -Lc '%d:%i' "$root/logs")
 export SUSTAINER_TEST_CONFIG="$root/config.toml"
 cargo test --locked -p sustainer-mcp-server --test workstation deployed_file_read_and_recovery -- --ignored
 test "$before" = "$(stat -Lc '%d:%i' "$root/logs")"
-for stream in system tool audit error; do
-    sudo cat "$root/logs/$stream.log" | python3 -c '
-import json, sys
-lines = sys.stdin.readlines()
-assert lines
-for line in lines:
-    event = json.loads(line)
-    assert all(k in event for k in ("request_id", "event", "status", "device_id", "duration_ms"))
-    assert not any(v in line for v in ("R1,10k", "bom.txt", "/var/lib/", "outside-link"))
-'
+libs=()
+for dep in target/release/deps target/release/build/*/*/out; do
+    if [[ -d "$dep" ]]; then libs+=(-L "dependency=$dep"); fi
 done
+json=$(find target/release -name 'libserde_json-*.rlib' -print -quit)
+rustc --edition 2024 -D warnings checks/linux-client.rs "${libs[@]}" --extern "serde_json=$json" -o target/linux-client
+target/linux-client "$root" streams
 echo 'Protected deployment and all four streams verified.'
 
 # OS-level negative cases are confined to a fresh scratch subtree. The service
@@ -41,28 +37,7 @@ sudo install -d -m 0755 "$root/check" "$root/check/empty"
 sudo install -o root -g "$group" -m 0620 /dev/null "$root/check/fixture"
 printf 'marker' | sudo tee "$root/check/fixture" >/dev/null
 sudo chattr +a "$root/check/fixture"
-setpriv --no-new-privs python3 - "$root" <<'PY'
-import os, pathlib, re, sys
-root = pathlib.Path(sys.argv[1])
-assert re.fullmatch(r"/var/lib/mcp-native\.[a-zA-Z0-9]{8}",str(root))
-assert root.stat().st_uid == 0 and os.geteuid() != 0
-p = root / "check"
-empty, target = p / "empty", p / "fixture"
-ids = [f.stat().st_ino for f in [p, empty, target]]
-for attempt in (lambda: os.rmdir(empty), lambda: os.rename(p, root / "moved"),
-                lambda: os.rename(empty, p / "other"), lambda: os.unlink(target),
-                lambda: os.truncate(target,0), lambda: os.replace(target,p / "replacement")):
-    try:
-        attempt()
-    except PermissionError:
-        continue
-    raise AssertionError("OS permitted an unexpected change")
-assert ids == [f.stat().st_ino for f in [p,empty,target]]
-with target.open("ab") as f:
-    f.write(b" appended")
-    f.flush()
-    os.fsync(f.fileno())
-PY
+setpriv --no-new-privs target/linux-client "$root" denials
 test "$(sudo cat "$root/check/fixture")" = 'marker appended'
 echo 'Protected fixture denied six OS mutations and retained its original content.'
 
@@ -81,7 +56,16 @@ sed 's@/input@/logs@' "$root/config.toml" | sudo tee "$root/overlap.toml" >/dev/
 for variant in alias unprotected; do
     sed "s@/logs@/$variant@" "$root/config.toml" | sudo tee "$root/$variant.toml" >/dev/null
 done
-python3 checks/linux-client.py "$root" "$root"
+sed 's/"filesystem.file.read"/"filesystem.file.read", "system.command.run"/' "$root/config.toml" | sudo tee "$root/command.toml" >/dev/null
+sudo tee -a "$root/command.toml" >/dev/null <<'TOML'
+
+[modules.common.commands.check]
+executable = "/usr/bin/dash"
+working_directory = "/usr/bin"
+args = ["-c", "printf private-test-marker-8923"]
+timeout_secs = 5
+TOML
+target/linux-client "$root" rpc
 
 sudo install -d -m 0755 "$root/shadow"
 sudo install -o root -g "$group" -m 0620 /dev/null "$root/shadow/audit.log"

@@ -76,7 +76,6 @@ pub fn verify_program(exe: &Path, cwd: &Path, logs: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        mcp_logging::check_installation(exe, cwd).map_err(|_| PathDenied)?;
         if meta.file_attributes() & 0x400 != 0
             || !exe
                 .extension()
@@ -205,6 +204,11 @@ impl Policy {
             }
         }
         Ok(policy)
+    }
+
+    #[cfg(windows)]
+    pub fn installations(&self) -> impl Iterator<Item = &Arc<Program>> {
+        self.commands.values().chain(self.applications.values())
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {

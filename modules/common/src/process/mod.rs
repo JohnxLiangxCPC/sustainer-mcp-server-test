@@ -41,7 +41,13 @@ impl Tool for Runner {
     }
 }
 fn command(profile: &Program) -> Command {
-    let mut cmd = Command::new(&profile.executable);
+    // cmd.exe also scans its own command line. The slash in System32/cmd.exe
+    // can be parsed as its /c switch. Rebuild with native separators before spawn.
+    #[cfg(windows)]
+    let executable: std::path::PathBuf = profile.executable.components().collect();
+    #[cfg(target_os = "linux")]
+    let executable = &profile.executable;
+    let mut cmd = Command::new(executable);
     cmd.args(&profile.args)
         .current_dir(&profile.cwd)
         .stdin(Stdio::null())

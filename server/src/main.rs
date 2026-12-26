@@ -124,8 +124,10 @@ fn run_configured(cfg: &Config, log: &Arc<Logger>) -> Result<(), String> {
     if cfg.modules.common.enabled && cfg.platform.desktop.backend != mcp_config::Backend::None {
         for exe in &cfg.modules.common.desktop_programs {
             let error = "Invalid configuration at modules.common.desktop_programs";
-            mcp_permission::verify_program(exe, exe.parent().ok_or(error)?, &cfg.logging.directory)
+            let parent = exe.parent().ok_or(error)?;
+            mcp_permission::verify_program(exe, parent, &cfg.logging.directory)
                 .map_err(|_| error)?;
+            mcp_logging::check_installation(exe, parent).map_err(|_| error)?;
         }
     }
     let mut registry = ToolRegistry::default();
