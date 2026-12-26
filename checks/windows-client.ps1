@@ -29,7 +29,7 @@ try {
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    $reject = @{overlap='Invalid configuration at modules.common.read_roots';alias='AUDIT_UNAVAILABLE';unprotected='AUDIT_UNAVAILABLE';invalid='Invalid configuration at line'}
+    $reject = @{writable='Invalid configuration at modules.common';overlap='Invalid configuration at modules.common.read_roots';alias='AUDIT_UNAVAILABLE';unprotected='AUDIT_UNAVAILABLE';invalid='Invalid configuration at line'}
     foreach ($variant in $reject.Keys) {
         $stage = "startup rejection ($variant)"
         $start.Arguments = "$root\$variant.toml"
@@ -38,7 +38,7 @@ try {
         if (-not $proc.WaitForExit(5000) -or $proc.ExitCode -ne 1 -or $proc.StandardOutput.ReadToEnd()) { throw 'Unsafe startup' }
         if (-not $proc.StandardError.ReadToEnd().Contains($reject[$variant])) { throw 'Unexpected startup error' }
     }
-    foreach ($variant in @('config','disabled','none','x11','auto')) {
+    foreach ($variant in @('config','disabled','none','x11','auto','command')) {
         $start.Arguments = "$root\$variant.toml"
         $proc = [Diagnostics.Process]::Start($start)
         $null = Invoke-FixtureRpc 'initialize' @{protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='test';version='1'}}
@@ -47,6 +47,7 @@ try {
         $tools = (Invoke-FixtureRpc 'tools/list' @{}).tools
         $names = @($tools | ForEach-Object { $_.name })
         $expected = if ($variant -eq 'disabled') {4} else {5}
+        if ($variant -eq 'command') { $expected += 1 }
         $capture = 'common__desktop__screen__capture'
         $live = $variant -eq 'auto' -and $names -contains $capture
         if ($live) { $expected += 1 }
@@ -56,6 +57,11 @@ try {
         $created = Invoke-FixtureRpc 'tools/call' @{name='task_create';arguments=@{}}
         $id = $created.structuredContent.task_id
         if (-not $id) {throw 'Missing task id'}
+        if ($variant -eq 'command') {
+            $stage = 'isolated command profile'
+            $cmd = Invoke-FixtureRpc 'tools/call' @{name='common__system__command__run';arguments=@{task_id=$id;profile='check'}}
+            if ($cmd.isError -or $cmd.structuredContent.exit_code -ne 0 -or $cmd.structuredContent.stdout.Trim() -ne 'synthetic-marker') { throw 'Command output' }
+        }
         $stage = 'direct call checks'
         $null = Invoke-FixtureRpc 'tools/call' @{name='delete_logs';arguments=@{password='synthetic-marker'}} -32601
         $null = Invoke-FixtureRpc 'tools/call' @{name='task_create';arguments=@{password='synthetic-marker'}} -32602

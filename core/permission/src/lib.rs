@@ -55,7 +55,7 @@ pub fn disjoint(path: &Path, logs: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_program(exe: &Path, cwd: &Path, logs: &Path) -> Result<()> {
+pub fn verify_program(exe: &Path, cwd: &Path, logs: &Path) -> Result<()> {
     let parent = exe.parent().ok_or(PathDenied)?;
     disjoint(parent, logs)?;
     disjoint(cwd, logs)?;
@@ -76,6 +76,7 @@ fn verify_program(exe: &Path, cwd: &Path, logs: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
+        mcp_logging::check_installation(exe, cwd).map_err(|_| PathDenied)?;
         if meta.file_attributes() & 0x400 != 0
             || !exe
                 .extension()
@@ -148,6 +149,12 @@ impl Policy {
                     );
                 }
             }
+            if (tool.spec().input == Input::Screen
+                || matches!(tool.spec().input,Input::Operation(op) if !op.process() && !op.workspace()))
+                && cfg.platform.desktop.backend == Backend::None
+            {
+                continue;
+            }
             if let Input::Operation(op) = tool.spec().input
                 && !op.process()
                 && !op.workspace()
@@ -155,12 +162,6 @@ impl Policy {
                 && (!c.isolated_desktop || policy.programs.is_empty())
             {
                 return Err(PathDenied);
-            }
-            if (tool.spec().input == Input::Screen
-                || matches!(tool.spec().input,Input::Operation(op) if !op.process() && !op.workspace()))
-                && cfg.platform.desktop.backend == Backend::None
-            {
-                continue;
             }
             if matches!(tool.spec().input,Input::Operation(op) if op.workspace())
                 && policy.workspace.is_none()
@@ -170,6 +171,9 @@ impl Policy {
                 for program in c.commands.values().chain(c.applications.values()) {
                     disjoint(path, &program.working_directory)?;
                     disjoint(path, program.executable.parent().ok_or(PathDenied)?)?;
+                }
+                for exe in &c.desktop_programs {
+                    disjoint(path, exe.parent().ok_or(PathDenied)?)?;
                 }
                 let (handle, id) = directory(path)?;
                 policy.workspace = Some(Arc::new(Root {

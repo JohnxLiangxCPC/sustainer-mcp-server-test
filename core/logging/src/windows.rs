@@ -59,6 +59,21 @@ pub fn harden_identity() -> Result<()> {
     Ok(())
 }
 
+// The Windows servicing identity owns protected System32 executables.
+fn trusted_installer(owner: PSID) -> bool {
+    let mut sid = null_mut();
+    let name = windows_sys::w!("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+    // SAFETY: owner is live until the enclosing descriptor is freed.
+    unsafe {
+        if ConvertStringSidToSidW(name, &mut sid) == 0 {
+            return false;
+        }
+        let matches = EqualSid(owner, sid) != 0;
+        LocalFree(sid);
+        matches
+    }
+}
+
 fn access(file: &File, kind: Kind) -> Result<()> {
     let token = token()?;
     let mapping = GENERIC_MAPPING {
@@ -89,7 +104,9 @@ fn access(file: &File, kind: Kind) -> Result<()> {
         )?;
         let trusted = !owner.is_null()
             && (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
-                || IsWellKnownSid(owner, WinLocalSystemSid) != 0);
+                || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || (matches!(kind, Kind::Program | Kind::ProgramDirectory)
+                    && trusted_installer(owner)));
         const MAXIMUM_ALLOWED: u32 = 0x02000000;
         let ok = AccessCheck(
             descriptor,
@@ -107,8 +124,10 @@ fn access(file: &File, kind: Kind) -> Result<()> {
     let mut denied = DELETE | WRITE_DAC | WRITE_OWNER | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
     denied |= match kind {
         Kind::Directory => FILE_DELETE_CHILD,
-        Kind::LogRoot => FILE_DELETE_CHILD | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
-        Kind::Config => FILE_WRITE_DATA | FILE_APPEND_DATA,
+        Kind::LogRoot | Kind::ProgramDirectory => {
+            FILE_DELETE_CHILD | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
+        }
+        Kind::Config | Kind::Program => FILE_WRITE_DATA | FILE_APPEND_DATA,
         Kind::Log => FILE_WRITE_DATA,
     };
     check(granted & denied == 0)
@@ -120,8 +139,8 @@ pub fn open(path: &Path, kind: Kind) -> Result<(File, Identity)> {
         | FILE_READ_ATTRIBUTES
         | SYNCHRONIZE
         | match kind {
-            Kind::Directory | Kind::LogRoot => 0,
-            Kind::Config => FILE_READ_DATA,
+            Kind::Directory | Kind::LogRoot | Kind::ProgramDirectory => 0,
+            Kind::Config | Kind::Program => FILE_READ_DATA,
             Kind::Log => {
                 flags |= FILE_FLAG_WRITE_THROUGH;
                 FILE_APPEND_DATA
@@ -135,11 +154,16 @@ pub fn open(path: &Path, kind: Kind) -> Result<(File, Identity)> {
     // SAFETY: file and info are valid throughout the call.
     check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0)?;
     check(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)?;
-    check(if matches!(kind, Kind::Directory | Kind::LogRoot) {
-        file.metadata()?.is_dir()
-    } else {
-        file.metadata()?.is_file() && info.nNumberOfLinks == 1
-    })?;
+    check(
+        if matches!(
+            kind,
+            Kind::Directory | Kind::LogRoot | Kind::ProgramDirectory
+        ) {
+            file.metadata()?.is_dir()
+        } else {
+            file.metadata()?.is_file() && (kind == Kind::Program || info.nNumberOfLinks == 1)
+        },
+    )?;
     access(&file, kind)?;
     let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     check(index != 0)?;

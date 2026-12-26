@@ -1,5 +1,7 @@
 //! Isolated append-only log and deployment file access.
 mod protection;
+#[cfg(windows)]
+pub use protection::check_installation;
 pub use protection::{harden_identity, read_config};
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]

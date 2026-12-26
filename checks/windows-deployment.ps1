@@ -47,7 +47,18 @@ try {
     [IO.File]::AppendAllText("$root\logs\system.log", $prefix)
     $cfg = (Get-Content -Raw examples/windows.toml).Replace('C:\Fixture',$root).Replace('1048576','6').Replace('max_file_size_mb = 100','max_file_size_mb = 1').Replace('queue_timeout_secs = 120','queue_timeout_secs = 1').Replace(', "desktop.screen.capture"','')
     New-Item -ItemType Junction -Path "$root\alias" -Target "$root\logs" | Out-Null
+    $profiles = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "system.command.run"') + @"
+
+[modules.common.commands.check]
+executable = 'C:\Windows\System32\cmd.exe'
+working_directory = 'C:\Windows\System32'
+args = ['/d', '/a', '/c', 'echo synthetic-marker']
+timeout_secs = 5
+"@
+    [IO.File]::WriteAllText("$root\command.toml", $profiles)
+    Set-FixtureAcl "$root\command.toml" '(R)'
     $denied = @{
+        writable = $profiles.Replace("working_directory = 'C:\Windows\System32'", "working_directory = '$root\temp'")
         overlap = $cfg.Replace('\Input','\LoGs')
         unprotected = $cfg.Replace('\logs','\temp')
         alias = $cfg.Replace('\logs','\alias')
@@ -143,6 +154,7 @@ try {
         throw 'Missing platform warning'
     }
     if ((Get-Item "$root\shadow\audit.log").Length -ne 0) { throw 'Unexpected shadow write' }
+    Write-Output 'Windows trusted command and writable working directory rejection verified.'
     Write-Output 'Protected identity, date, storage and terminal simulations verified.'
     Write-Output 'Windows rotation, cancellation, expiry, correlation, recovery and rejected startup verified.'
     Write-Output 'Windows protected service, five policies, six OS denials and all four streams verified.'

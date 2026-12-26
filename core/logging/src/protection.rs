@@ -17,6 +17,10 @@ pub use os::harden_identity;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Directory,
+    #[cfg(windows)]
+    Program,
+    #[cfg(windows)]
+    ProgramDirectory,
     LogRoot,
     Config,
     Log,
@@ -58,6 +62,18 @@ fn directory(path: &Path) -> Result<Identity> {
         }
     }
     last.ok_or(Unavailable)
+}
+
+/// Use the deployment ACL checks for approved binaries, including Windows components.
+#[cfg(windows)]
+pub fn check_installation(exe: &Path, cwd: &Path) -> Result<()> {
+    clean(exe)?;
+    for path in [exe.parent().ok_or(Unavailable)?, cwd] {
+        directory(path)?;
+        os::open(path, Kind::ProgramDirectory)?;
+    }
+    os::open(exe, Kind::Program)?;
+    Ok(())
 }
 
 pub fn read_config(path: &Path) -> Result<String> {

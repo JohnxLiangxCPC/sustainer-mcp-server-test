@@ -204,6 +204,10 @@ fn input_requires_configured_isolation_and_programs() {
         PlatformHandle::with_factory(|| panic!("not authorized")),
     )
     .unwrap();
+    cfg.platform.desktop.backend = mcp_config::Backend::None;
+    let hidden = Router::new(&cfg, &r, Arc::new(TestLog::default())).unwrap();
+    drop(hidden);
+    cfg.platform.desktop.backend = mcp_config::Backend::Auto;
     for isolated in [false, true] {
         cfg.modules.common.isolated_desktop = isolated;
         assert!(Router::new(&cfg, &r, Arc::new(TestLog::default())).is_err());
@@ -317,6 +321,9 @@ async fn workspace_inventory_rejects_unsafe_files_and_log_overlap() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&cfg.logging.directory, dir.join("linked")).unwrap();
     cfg.modules.common.workspace_root = Some(dir.clone());
+    cfg.modules.common.desktop_programs = vec![dir.join("program.exe")];
+    assert!(Router::new(&cfg, &reg, log.clone()).is_err());
+    cfg.modules.common.desktop_programs.clear();
     let mut c = Client::connect(Router::new(&cfg, &reg, log.clone()).unwrap(), log).await;
     let id =
         c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();

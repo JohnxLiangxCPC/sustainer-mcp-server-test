@@ -120,12 +120,29 @@ fn run_configured(cfg: &Config, log: &Arc<Logger>) -> Result<(), String> {
         mcp_permission::disjoint(&scope, &cfg.logging.directory)
             .map_err(|_| "Unsafe logging scope")?;
     }
+    #[cfg(windows)]
+    if cfg.modules.common.enabled && cfg.platform.desktop.backend != mcp_config::Backend::None {
+        for exe in &cfg.modules.common.desktop_programs {
+            let error = "Invalid configuration at modules.common.desktop_programs";
+            mcp_permission::verify_program(exe, exe.parent().ok_or(error)?, &cfg.logging.directory)
+                .map_err(|_| error)?;
+        }
+    }
     let mut registry = ToolRegistry::default();
     mcp_common::register_with_platform(&mut registry, platform(cfg.platform.desktop.backend))
         .map_err(|e| e.to_string())?;
     let router = Router::new(cfg, &registry, log.clone()).map_err(|e| match e {
         ToolError::UnknownTool => "Invalid configuration at modules.common.functions",
         ToolError::AuditUnavailable => "AUDIT_UNAVAILABLE",
+        _ if cfg
+            .modules
+            .common
+            .functions
+            .iter()
+            .any(|f| f != "filesystem.file.read" && f != "desktop.screen.capture") =>
+        {
+            "Invalid configuration at modules.common"
+        }
         _ => "Invalid configuration at modules.common.read_roots",
     })?;
     let runtime = tokio::runtime::Runtime::new().map_err(|_| "Runtime unavailable")?;
