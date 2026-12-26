@@ -2,42 +2,27 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $env:TMP = $env:TEMP = "$root\temp"
 $stage = 'initialization'
-function Invoke-FixtureRpc([string]$Method,[hashtable]$Body) {
+function Invoke-FixtureRpc([string]$Method,[hashtable]$Body, [int]$ExpectedError = 0) {
     $msg = @{jsonrpc='2.0';id=1;method=$Method;params=$Body} | ConvertTo-Json -Compress -Depth 8
     $proc.StandardInput.WriteLine($msg)
     $reply = $proc.StandardOutput.ReadLine()
     if (-not $reply) {throw 'No reply'}
-    return ($reply | ConvertFrom-Json).result
+    $message = $reply | ConvertFrom-Json
+    if ($message.jsonrpc -ne '2.0' -or $message.id -ne 1 -or [int]$message.error.code -ne $ExpectedError) {throw 'Invalid response'}
+    return $message.result
 }
 try {
     if ($root -notmatch '^C:\\mcp[0-9a-f]{10}$' -or [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1] -ne (Split-Path $root -Leaf)) {throw 'Invalid test scope'}
     $stage = 'isolated ACL checks'
-    # Only target the throwaway sentinel and empty directory. The service never sees them.
-    $fixture = "$root\check\fixture"
-    [IO.File]::WriteAllText("$root\temp\replacement",'new')
-    foreach ($operation in @(
-        { [IO.Directory]::Delete("$root\check\empty") },
-        { [IO.Directory]::Move("$root\check", "$root\relocated") },
-        { [IO.File]::Delete($fixture) },
-        { [IO.File]::Move($fixture,"$root\check\moved") },
-        { [IO.File]::WriteAllText($fixture,'truncated') },
-        { [IO.File]::Replace("$root\temp\replacement",$fixture,"$root\temp\backup") }
-    )) {
-        try { & $operation }
-        catch {
-            $cause=$_.Exception.GetBaseException()
-            if ($cause -is [UnauthorizedAccessException] -or ($cause -is [IO.IOException] -and ($cause.HResult -band 0xffff) -eq 5)) { continue }
-            throw
-        }
-        throw 'Unexpected OS mutation'
-    }
+    & "$PSScriptRoot\denials.exe" $root
+    if ($LASTEXITCODE -ne 0) { throw 'ACL check failed' }
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = "$PSScriptRoot\service.exe"
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    foreach ($variant in @('config','disabled','none','x11')) {
+    foreach ($variant in @('config','disabled','none','x11','auto')) {
         $start.Arguments = "$root\$variant.toml"
         $proc = [Diagnostics.Process]::Start($start)
         $null = Invoke-FixtureRpc 'initialize' @{protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='test';version='1'}}
@@ -46,12 +31,22 @@ try {
         $tools = (Invoke-FixtureRpc 'tools/list' @{}).tools
         $names = @($tools | ForEach-Object { $_.name })
         $expected = if ($variant -eq 'disabled') {4} else {5}
-        if ($names.Count -ne $expected -or $names -contains 'common__desktop__screen__capture') {throw 'Unexpected discovery'}
+        $capture = 'common__desktop__screen__capture'
+        $live = $variant -eq 'auto' -and $names -contains $capture
+        if ($live) { $expected += 1 }
+        if ($names.Count -ne $expected -or (-not $live -and $names -contains $capture)) {throw 'Unexpected discovery'}
         if ($variant -ne 'disabled' -and $names -notcontains 'common__filesystem__file__read') {throw 'Missing read'}
         $stage = 'task creation'
         $created = Invoke-FixtureRpc 'tools/call' @{name='task_create';arguments=@{}}
         $id = $created.structuredContent.task_id
         if (-not $id) {throw 'Missing task id'}
+        $stage = 'direct call checks'
+        $null = Invoke-FixtureRpc 'tools/call' @{name='delete_logs';arguments=@{password='synthetic-marker'}} -32601
+        $null = Invoke-FixtureRpc 'tools/call' @{name='task_create';arguments=@{password='synthetic-marker'}} -32602
+        if (-not $live) { $null = Invoke-FixtureRpc 'tools/call' @{name=$capture;arguments=@{task_id=$id}} -32601 }
+        if ($variant -eq 'disabled') {
+            $null = Invoke-FixtureRpc 'tools/call' @{name='common__filesystem__file__read';arguments=@{task_id=$id;path='bom.txt'}} -32601
+        }
         $stage = 'file checks'
         if ($variant -ne 'disabled') {
             foreach ($path in @('outside-link','oversized.txt','bom.txt')) {
@@ -61,13 +56,43 @@ try {
                 if ($path -eq 'bom.txt' -and ($reply.structuredContent.text -ne 'R1,10k' -or $reply.structuredContent.bytes -ne 6)) {throw 'Read mismatch'}
             }
         }
+        if ($live) {
+            $stage = 'interactive MCP pattern'
+            . "$PSScriptRoot\pattern.ps1"
+            $form = Show-FixturePattern
+            try {
+                $reply = Invoke-FixtureRpc 'tools/call' @{name=$capture;arguments=@{task_id=$id}}
+                $image = $reply.content[0]
+                if ($reply.isError -or $image.mimeType -ne 'image/png') {throw 'No image'}
+                $stream = [IO.MemoryStream]::new([Convert]::FromBase64String($image.data))
+                $bmp = [Drawing.Bitmap]::new($stream)
+                try {
+                    if ($bmp.Width -ne $reply.structuredContent.width -or $bmp.Height -ne $reply.structuredContent.height) {throw 'Dimension mismatch'}
+                    $colors = @([Drawing.Color]::Red,[Drawing.Color]::Lime,[Drawing.Color]::Blue,[Drawing.Color]::White)
+                    for ($i=0;$i -lt 4;$i++) {
+                        $x = [int]($bmp.Width * (1 + 2 * ($i % 2)) / 4)
+                        $y = [int]($bmp.Height * (1 + 2 * [Math]::Floor($i / 2)) / 4)
+                        if ($bmp.GetPixel($x,$y).ToArgb() -ne $colors[$i].ToArgb()) {throw 'Color mismatch'}
+                    }
+                    $checked = $true
+                } finally {
+                    $bmp.Dispose()
+                    $stream.Dispose()
+                }
+            } finally {
+                $form.Close()
+                $form.Dispose()
+            }
+        }
         $stage = 'task finish'
         $done = Invoke-FixtureRpc 'tools/call' @{name='task_finish';arguments=@{task_id=$id}}
         if ($done.structuredContent.state -ne 'completed') {throw 'Cleanup failed'}
         $proc.StandardInput.Close()
         if (-not $proc.WaitForExit(10000) -or $proc.ExitCode -ne 0) {throw 'Shutdown failed'}
+        if ($proc.StandardOutput.ReadToEnd() -or $proc.StandardError.ReadToEnd() -match 'synthetic-marker|iVBORw0KGgo|R1,10k|bom\.txt|outside-link|C:\\') {throw 'Stream contract failed'}
     }
-    Set-Content -Path "$root\temp\status" -Value 'Windows deployment checks passed.'
+    $summary = if ($checked) {'MCP image decoded and four colors verified.'} else {'No interactive service session. Image check skipped.'}
+    Set-Content -Path "$root\temp\status" -Value "Windows deployment checks passed. $summary"
 } catch {
     $reason=$_.Exception.GetBaseException().GetType().Name
     if ($proc -and $proc.HasExited) {

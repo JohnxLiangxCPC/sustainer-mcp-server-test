@@ -40,7 +40,7 @@ try {
     $cfg = (Get-Content -Raw examples/windows.toml).Replace('C:\Fixture',$root).Replace('1048576','6').Replace(', "desktop.screen.capture"','')
     [IO.File]::WriteAllText("$root\config.toml", $cfg)
     Set-FixtureAcl "$root\config.toml" '(R)'
-    foreach ($variant in @('none', 'disabled', 'x11')) {
+    foreach ($variant in @('none', 'disabled', 'x11', 'auto')) {
         $copy = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "desktop.screen.capture"')
         if ($variant -eq 'disabled') {
             $copy = $copy.Replace('enabled = true','enabled = false')
@@ -61,10 +61,14 @@ try {
     [IO.File]::WriteAllText("$root\Input\oversized.txt",'R1,10k!')
     New-Item -ItemType SymbolicLink -Path "$root\Input\outside-link" -Target "$root\config.toml" | Out-Null
     Copy-Item target\debug\sustainer-mcp-server.exe "$root\bin\service.exe"
+    rustc +stable --edition 2024 checks/windows-denials.rs -o "$root\bin\denials.exe"
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compile ACL fixture' }
+    Copy-Item checks\pattern.ps1 "$root\bin\pattern.ps1"
     Copy-Item checks\windows-client.ps1 "$root\bin\client.ps1"
     $credential = [PSCredential]::new("$env:COMPUTERNAME\$name",$secret)
     $worker = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -WorkingDirectory "$root\bin" -ArgumentList @('-NoProfile','-NonInteractive','-File',"$root\bin\client.ps1") -PassThru
     if (-not $worker.WaitForExit(45000)) { throw 'Service fixture timed out' }
+    if (Test-Path "$root\temp\denials") { Get-Content "$root\temp\denials" }
     if (Test-Path "$root\temp\status") { Get-Content "$root\temp\status" }
     if ($worker.ExitCode -ne 0) { throw 'Isolated service check failed' }
     foreach ($stream in @('system','tool','audit','error')) {
@@ -72,16 +76,16 @@ try {
         if (-not $lines) { throw 'Empty stream' }
         foreach ($line in $lines) {
             $event = ConvertFrom-Json $line
-            if (-not $event.request_id -or $line -match 'R1,10k|bom\.txt|outside-link|C:\\') {throw 'Journal contract failed'}
+            if (-not $event.request_id -or $line -match 'synthetic-marker|iVBORw0KGgo|R1,10k|bom\.txt|outside-link|C:\\') {throw 'Journal contract failed'}
         }
     }
-    if ((Get-Item "$root\check").CreationTimeUtc -ne $created -or [IO.File]::ReadAllText("$root\check\fixture") -ne 'marker') {
+    if ((Get-Item "$root\check").CreationTimeUtc -ne $created -or [IO.File]::ReadAllText("$root\check\fixture") -ne 'marker appended') {
         throw 'Isolated ACL fixture changed'
     }
     if (-not (Select-String -Path "$root\logs\system.log" -Quiet -SimpleMatch 'PLATFORM_UNSUPPORTED')) {
         throw 'Missing platform warning'
     }
-    Write-Output 'Windows protected service, four policies, six OS denials and all four streams verified.'
+    Write-Output 'Windows protected service, five policies, six OS denials and all four streams verified.'
 } finally {
     Remove-LocalUser -SID $account.SID
     $secret.Dispose()
