@@ -192,7 +192,23 @@ impl Tool for Visual {
             .map_err(|_| ToolError::UnknownOutcome)?;
         let scene = self.platform.scene().map_err(error)?;
         let crop = match op {
-            Op::Create
+            Op::SessionCreate
+            | Op::SessionList
+            | Op::SessionClose
+            | Op::Execute
+            | Op::Async
+            | Op::Output
+            | Op::JobStatus
+            | Op::Cancel
+            | Op::GetDir
+            | Op::SetDir
+            | Op::UploadBegin
+            | Op::UploadChunk
+            | Op::UploadFinish
+            | Op::UploadAbort
+            | Op::Download
+            | Op::Digest
+            | Op::Create
             | Op::Edit
             | Op::Copy
             | Op::Rename

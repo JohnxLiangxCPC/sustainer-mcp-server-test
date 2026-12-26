@@ -101,6 +101,8 @@ pub enum Request {
 
 /// Restricted operations anchored to the configured directory handle.
 pub trait Workspace: Send + Sync + std::fmt::Debug {
+    fn path(&self) -> &std::path::Path;
+    fn child(&self, name: &str, create: bool) -> Result<Arc<dyn Workspace>, ToolError>;
     fn list(&self, query: &str, ctx: &TaskContext)
     -> Result<(Vec<(String, u64)>, bool), ToolError>;
     fn open(&self, name: &str) -> Result<File, ToolError>;
@@ -117,6 +119,13 @@ pub struct Program {
 }
 #[derive(Debug)]
 pub enum ValidatedArgs {
+    Terminal {
+        op: Operation,
+        args: Value,
+        root: Arc<dyn Workspace>,
+        shell: Option<Arc<Program>>,
+        path: Vec<std::path::PathBuf>,
+    },
     Workspace {
         op: Operation,
         args: Value,
@@ -179,7 +188,7 @@ impl ValidatedArgs {
                 },
                 hold: Hold::Call,
             },
-            Self::Program { .. } => ResourceClaim {
+            Self::Terminal { .. } | Self::Program { .. } => ResourceClaim {
                 key: Resource::Process,
                 mode: Mode::Exclusive,
                 hold: Hold::Call,
@@ -202,12 +211,33 @@ impl ValidatedArgs {
 pub struct TaskContext {
     pub id: Uuid,
     stop: Arc<AtomicBool>,
+    state: Arc<std::sync::Mutex<TaskState>>,
 }
+type TaskState = std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any + Send>>;
 impl TaskContext {
+    /// Handlers share bounded state only within the owning scheduler task.
+    pub fn with_state<T: Default + Send + 'static, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> Result<R, ToolError>,
+    ) -> Result<R, ToolError> {
+        let mut states = self.state.lock().map_err(|_| ToolError::UnknownOutcome)?;
+        if self.cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let state = states
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Box::<T>::default());
+        f(state.downcast_mut::<T>().ok_or(ToolError::UnknownOutcome)?)
+    }
+    pub fn release(&self) {
+        self.cancel();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     pub fn new(id: Uuid) -> Self {
         Self {
             id,
             stop: Arc::default(),
+            state: Arc::default(),
         }
     }
     pub fn cancel(&self) {

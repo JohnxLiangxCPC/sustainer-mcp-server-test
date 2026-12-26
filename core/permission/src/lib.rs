@@ -89,6 +89,8 @@ pub fn verify_program(exe: &Path, cwd: &Path, logs: &Path) -> Result<()> {
 
 pub struct Policy {
     workspace: Option<Arc<Root>>,
+    shells: BTreeMap<String, Arc<Program>>,
+    terminal_path: Vec<PathBuf>,
     commands: BTreeMap<String, Arc<Program>>,
     applications: BTreeMap<String, Arc<Program>>,
     programs: Arc<[PathBuf]>,
@@ -103,6 +105,8 @@ impl Policy {
         let c = &cfg.modules.common;
         let mut policy = Self {
             workspace: None,
+            shells: Default::default(),
+            terminal_path: Default::default(),
             commands: Default::default(),
             applications: Default::default(),
             programs: c.desktop_programs.clone().into(),
@@ -147,6 +151,33 @@ impl Policy {
                         }),
                     );
                 }
+            }
+            if matches!(tool.spec().input,Input::Operation(op) if op.terminal())
+                && policy.shells.is_empty()
+            {
+                if !c.isolated_terminal || c.terminal_shells.is_empty() {
+                    return Err(PathDenied);
+                }
+                let root = c.workspace_root.as_ref().ok_or(PathDenied)?;
+                for (name, exe) in &c.terminal_shells {
+                    let dir = exe.parent().ok_or(PathDenied)?;
+                    verify_program(exe, dir, &policy.logs)?;
+                    disjoint(root, dir)?;
+                    policy.shells.insert(
+                        name.clone(),
+                        Arc::new(Program {
+                            executable: exe.clone(),
+                            cwd: dir.into(),
+                            args: vec![],
+                            timeout: std::time::Duration::ZERO,
+                        }),
+                    );
+                }
+                for dir in &c.terminal_path {
+                    disjoint(root, dir)?;
+                    disjoint(dir, &policy.logs)?;
+                }
+                policy.terminal_path = c.terminal_path.clone();
             }
             if (tool.spec().input == Input::Screen
                 || matches!(tool.spec().input,Input::Operation(op) if !op.process() && !op.workspace()))
@@ -208,7 +239,10 @@ impl Policy {
 
     #[cfg(windows)]
     pub fn installations(&self) -> impl Iterator<Item = &Arc<Program>> {
-        self.commands.values().chain(self.applications.values())
+        self.commands
+            .values()
+            .chain(self.applications.values())
+            .chain(self.shells.values())
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
@@ -224,6 +258,28 @@ impl Policy {
     pub fn authorize(&self, req: Request) -> Result<ValidatedArgs> {
         let (path, root_index) = match req {
             Request::Screen => return Ok(ValidatedArgs::Screen),
+            Request::Operation(op, args) if op.terminal() => {
+                let root = self.workspace.as_ref().ok_or(PathDenied)?;
+                root.verify()?;
+                let shell = if op == mcp_registry::Operation::SessionCreate {
+                    let p = self
+                        .shells
+                        .get(args["shell"].as_str().ok_or(PathDenied)?)
+                        .ok_or(PathDenied)?
+                        .clone();
+                    verify_program(&p.executable, &p.cwd, &self.logs)?;
+                    Some(p)
+                } else {
+                    None
+                };
+                return Ok(ValidatedArgs::Terminal {
+                    op,
+                    args,
+                    root: root.clone(),
+                    shell,
+                    path: self.terminal_path.clone(),
+                });
+            }
             Request::Operation(op, args) if op.workspace() => {
                 let root = self.workspace.as_ref().ok_or(PathDenied)?;
                 root.verify()?;
@@ -308,6 +364,8 @@ mod tests {
         let (handle, id) = directory(&path).unwrap();
         Policy {
             workspace: None,
+            shells: Default::default(),
+            terminal_path: Default::default(),
             commands: Default::default(),
             applications: Default::default(),
             programs: Default::default(),

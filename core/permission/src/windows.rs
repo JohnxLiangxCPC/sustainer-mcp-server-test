@@ -156,3 +156,15 @@ pub(super) fn move_file(root: &Root, name: &str, dest: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub(super) fn child(root: &Root, name: &str, create: bool) -> Result<(File, FileId)> {
+    let _parents = pin(root)?;
+    let path = root.path.join(name);
+    if create
+        && let Err(e) = std::fs::create_dir(&path)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(PathDenied);
+    }
+    open(&path, true)
+}

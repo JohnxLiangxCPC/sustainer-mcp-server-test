@@ -78,6 +78,9 @@ pub struct Common {
     pub functions: Vec<String>,
     pub desktop_programs: Vec<PathBuf>,
     pub isolated_desktop: bool,
+    pub isolated_terminal: bool,
+    pub terminal_shells: BTreeMap<String, PathBuf>,
+    pub terminal_path: Vec<PathBuf>,
     pub commands: BTreeMap<String, CommandProfile>,
     pub applications: BTreeMap<String, CommandProfile>,
     pub workspace_root: Option<PathBuf>,
@@ -218,6 +221,20 @@ impl Config {
                         }
                 }),
             "modules.common.commands",
+        )?;
+        require(
+            c.terminal_path.len() <= 32
+                && c.terminal_path.iter().all(|p| p.is_absolute())
+                && c.terminal_shells.iter().all(|(k, p)| {
+                    p.is_absolute()
+                        && p.file_name().is_some()
+                        && if cfg!(windows) {
+                            matches!(k.as_str(), "cmd" | "powershell" | "pwsh")
+                        } else {
+                            matches!(k.as_str(), "sh" | "bash" | "dash")
+                        }
+                }),
+            "modules.common.terminal_shells",
         )?;
         let mut names = HashSet::new();
         for name in &c.functions {

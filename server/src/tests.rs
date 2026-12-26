@@ -326,3 +326,4 @@ async fn repeated_capture_shares_one_backend_and_task_lock() {
 }
 
 mod automation;
+mod build;

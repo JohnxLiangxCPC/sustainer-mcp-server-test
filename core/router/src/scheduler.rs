@@ -62,6 +62,7 @@ impl Task {
             self.started.get_or_insert(now);
         }
         if state.terminal() {
+            self.ctx.release();
             self.locks.clear();
         }
     }

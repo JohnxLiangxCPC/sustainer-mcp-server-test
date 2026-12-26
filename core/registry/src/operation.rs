@@ -61,6 +61,22 @@ macro_rules! operations {
 }
 
 operations! {
+    SessionCreate,"terminal.session.create","Open a task-owned shell in the workspace using a configured shell name.",true,&[("shell",Field::Text(32),true)];
+    SessionList,"terminal.session.list","List only this task’s shell sessions and current operation IDs.",false,&[];
+    SessionClose,"terminal.session.close","Stop a shell, its active command and its managed processes.",true,&[("session_id",Field::Id,true)];
+    Execute,"terminal.command.execute","Run a command in a persistent shell and wait for bounded stdout, stderr and exit code.",true,&[("session_id",Field::Id,true),("command",Field::Text(16384),true),("timeout_secs",Field::Int(1,1800),false)];
+    Async,"terminal.command.execute_async","Run in the background. Poll the returned operation ID before reusing the shell.",true,&[("session_id",Field::Id,true),("command",Field::Text(16384),true),("timeout_secs",Field::Int(1,1800),false)];
+    Output,"terminal.command.output","Poll the latest bounded stdout and stderr for one operation.",false,&[("session_id",Field::Id,true),("operation_id",Field::Id,true)];
+    JobStatus,"terminal.command.status","Check whether the latest command has finished and inspect its exit code.",false,&[("session_id",Field::Id,true),("operation_id",Field::Id,true)];
+    Cancel,"terminal.command.cancel","Cancel a running operation and terminate its shell to avoid reusing partial state.",true,&[("session_id",Field::Id,true),("operation_id",Field::Id,true)];
+    GetDir,"terminal.directory.get","Get the live shell working directory.",false,&[("session_id",Field::Id,true)];
+    SetDir,"terminal.directory.set","Enter an existing workspace directory. Use . for the workspace root.",true,&[("session_id",Field::Id,true),("path",Field::Text(1024),true)];
+    UploadBegin,"transfer.upload.begin","Stage a workspace file. Declare byte length and optional SHA-256.",true,&[("path",Field::Text(1024),true),("size",Field::Int(0,67108864),true),("sha256",Field::Text(64),false)];
+    UploadChunk,"transfer.upload.chunk","Append base64 bytes at the exact next offset. Limit 192 KiB decoded.",true,&[("upload_id",Field::Id,true),("offset",Field::Int(0,67108864),true),("data",Field::Text(262144),true)];
+    UploadFinish,"transfer.upload.finish","Verify the upload and publish a new file under the workspace.",true,&[("upload_id",Field::Id,true)];
+    UploadAbort,"transfer.upload.abort","Discard this task’s pending in-memory upload.",true,&[("upload_id",Field::Id,true)];
+    Download,"transfer.download.chunk","Read up to 192 KiB as base64 at a workspace byte offset.",false,&[("path",Field::Text(1024),true),("offset",Field::Int(0,1073741824),true),("length",Field::Int(1,196608),false)];
+    Digest,"transfer.file.info","Get size and SHA-256 of a regular workspace artifact up to 1 GiB.",false,&[("path",Field::Text(1024),true)];
     Create,"filesystem.file.create","Create a new UTF-8 workspace file without overwrite.",true,&[("name",Field::Text(255),true),("text",Field::Body,true)];
     Edit,"filesystem.file.edit","Replace the UTF-8 contents of an existing workspace file.",true,&[("name",Field::Text(255),true),("text",Field::Body,true)];
     Copy,"filesystem.file.copy","Copy one workspace file to a new name.",true,&[("name",Field::Text(255),true),("destination",Field::Text(255),true)];
@@ -87,17 +103,45 @@ operations! {
 }
 
 impl Operation {
-    pub fn workspace(self) -> bool {
+    pub fn terminal(self) -> bool {
         matches!(
             self,
-            Self::Create
-                | Self::Edit
-                | Self::Copy
-                | Self::Rename
-                | Self::List
-                | Self::Search
-                | Self::Info
+            Self::SessionCreate
+                | Self::SessionList
+                | Self::SessionClose
+                | Self::Execute
+                | Self::Async
+                | Self::Output
+                | Self::JobStatus
+                | Self::Cancel
+                | Self::GetDir
+                | Self::SetDir
         )
+    }
+    pub fn transfer(self) -> bool {
+        matches!(
+            self,
+            Self::UploadBegin
+                | Self::UploadChunk
+                | Self::UploadFinish
+                | Self::UploadAbort
+                | Self::Download
+                | Self::Digest
+        )
+    }
+    pub fn workspace(self) -> bool {
+        self.terminal()
+            || self.transfer()
+            || matches!(
+                self,
+                Self::Create
+                    | Self::Edit
+                    | Self::Copy
+                    | Self::Rename
+                    | Self::List
+                    | Self::Search
+                    | Self::Info
+            )
     }
     pub fn process(self) -> bool {
         matches!(self, Self::Run | Self::Launch | Self::Status)

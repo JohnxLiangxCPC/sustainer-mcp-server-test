@@ -21,7 +21,7 @@ fn open(fd: i32, path: &Path, dir: bool, flags: i32) -> Result<(File, FileId)> {
         how.mode = 0o600;
     }
     how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
-    if !dir {
+    if fd != libc::AT_FDCWD {
         how.resolve |= libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV;
     }
     // SAFETY: name and how live through the syscall. Only a fresh fd is adopted.
@@ -83,4 +83,18 @@ pub(super) fn move_file(root: &Root, name: &str, dest: &str) -> Result<()> {
         return Err(PathDenied);
     }
     Ok(())
+}
+
+pub(super) fn child(root: &Root, name: &str, create: bool) -> Result<(File, FileId)> {
+    let fd = root.handle.as_raw_fd();
+    if create {
+        let part = CString::new(name).map_err(|_| PathDenied)?;
+        // SAFETY: name is one validated path component below a live directory.
+        if unsafe { libc::mkdirat(fd, part.as_ptr(), 0o700) } != 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(PathDenied);
+        }
+    }
+    open(fd, Path::new(name), true, 0)
 }

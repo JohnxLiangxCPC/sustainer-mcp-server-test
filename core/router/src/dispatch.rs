@@ -153,7 +153,12 @@ impl Router {
         r.task_id = Some(id);
         let validated = self.policy.authorize(req)?;
         #[cfg(windows)]
-        if let ValidatedArgs::Program { profile, .. } = &validated {
+        if let ValidatedArgs::Program { profile, .. }
+        | ValidatedArgs::Terminal {
+            shell: Some(profile),
+            ..
+        } = &validated
+        {
             mcp_logging::check_installation(&profile.executable, &profile.cwd)
                 .map_err(|_| ToolError::PathDenied)?;
         }

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod application;
+mod terminal;
 #[cfg(windows)]
 mod windows;
 const LIMIT: usize = 64 * 1024;
@@ -21,6 +22,7 @@ const LIMIT: usize = 64 * 1024;
 struct Runner(ToolSpec);
 pub fn register(registry: &mut ToolRegistry) -> Result<(), RegistryError> {
     application::register(registry)?;
+    terminal::register(registry)?;
     let op = Operation::Run;
     registry.register(Runner(ToolSpec{id:op.id(),description:op.description(),read_only:false,timeout:Duration::from_secs(125),input:Input::Operation(op),output_schema:json!({"type":"object","required":["stdout","stderr","exit_code","truncated"]})}))
 }

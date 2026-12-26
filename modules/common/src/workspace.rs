@@ -31,7 +31,10 @@ fn write(mut file: File, data: &[u8]) -> Result<ToolOutput, ToolError> {
 
 struct Files(ToolSpec);
 pub fn register(registry: &mut ToolRegistry) -> Result<(), RegistryError> {
-    for &op in Op::ALL.iter().filter(|op| op.workspace()) {
+    for &op in Op::ALL
+        .iter()
+        .filter(|op| op.workspace() && !op.transfer() && !op.terminal())
+    {
         let spec = ToolSpec {
             id: op.id(),
             description: op.description(),

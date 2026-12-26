@@ -2,12 +2,14 @@
 mod desktop;
 mod filesystem;
 mod process;
+mod transfer;
 mod workspace;
 use mcp_registry::{RegistryError, ToolRegistry};
 
 pub fn register(registry: &mut ToolRegistry) -> Result<(), RegistryError> {
     registry.register(filesystem::ReadFile::new())?;
     workspace::register(registry)?;
+    transfer::register(registry)?;
     process::register(registry)
 }
 

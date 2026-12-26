@@ -49,6 +49,21 @@ impl Root {
     }
 }
 impl Workspace for Root {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn child(&self, name: &str, create: bool) -> Result<Arc<dyn Workspace>> {
+        validate(name)?;
+        self.verify()?;
+        let (handle, id) = os::child(self, name, create)?;
+        let root = Root {
+            path: self.path.join(name),
+            handle,
+            id,
+        };
+        root.verify()?;
+        Ok(Arc::new(root))
+    }
     fn create(&self, name: &str) -> Result<File> {
         validate(name)?;
         self.verify()?;
