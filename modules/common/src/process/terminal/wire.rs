@@ -55,7 +55,7 @@ impl Shell {
                     "$mcpOut = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)); ",
                     "$mcpErr = [IO.StreamWriter]::new([Console]::OpenStandardError(), [Text.UTF8Encoding]::new($false)); ",
                     "$mcpOut.AutoFlush = $true; $mcpErr.AutoFlush = $true; ",
-                    "[Console]::SetOut($mcpOut); [Console]::SetError($mcpErr); ",
+                    "[Console]::SetIn([IO.TextReader]::Null); [Console]::SetOut($mcpOut); [Console]::SetError($mcpErr); ",
                     "while ($null -ne ($mcpFrame = $mcpIn.ReadLine())) { . ([ScriptBlock]::Create($mcpFrame)) }"
                 ),
             ],
@@ -124,7 +124,7 @@ impl Shell {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 let enc = STANDARD.encode(script);
                 format!(
-                    "$ProgressPreference='SilentlyContinue'; [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}')))) | Out-String -Stream | ForEach-Object {{ [Console]::Out.WriteLine($_) }}; $mcpOk=$?; $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
+                    "$ProgressPreference='SilentlyContinue'; [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ $mcpCode = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}'))); [Console]::Error.WriteLine('parsed'); $null | . $mcpCode | ForEach-Object {{ [Console]::Out.WriteLine($_) }}; $mcpOk=$?; [Console]::Error.WriteLine('done'); $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
                 )
             }
             _ => {
