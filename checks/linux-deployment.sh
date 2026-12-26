@@ -75,3 +75,6 @@ cargo test --locked -p mcp-logging deployed_identity_date_and_storage_faults -- 
 test ! -s "$root/shadow/audit.log"
 test "$before" = "$(stat -Lc '%d:%i' "$root/logs")"
 echo 'Protected identity, date and storage simulations verified.'
+
+cargo test --locked -p sustainer-mcp-server --features settings --bin sustainer-settings
+echo 'Settings editor round trip and protected file rejection verified.'

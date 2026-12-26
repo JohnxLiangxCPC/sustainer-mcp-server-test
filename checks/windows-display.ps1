@@ -20,3 +20,9 @@ try {
     $form.Close()
     $form.Dispose()
 }
+
+cargo test --locked -p sustainer-mcp-server --features settings --bin sustainer-settings
+if ($LASTEXITCODE -ne 0) { throw 'Settings editor checks failed' }
+cargo test --locked -p sustainer-mcp-server --features settings --bin sustainer-settings notification_area_restores_local_window -- --ignored
+if ($LASTEXITCODE -ne 0) { throw 'Windows tray checks failed' }
+Write-Output 'Settings editor and notification area hide and restore verified.'
