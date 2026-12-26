@@ -90,6 +90,7 @@ impl DesktopBackend for Fake {
     fn scene(&self) -> Result<Scene, PlatformError> {
         let window = Window {
             native: 555,
+            kind: "window",
             pid: 99,
             created: 1,
             executable: "editor".into(),
@@ -156,10 +157,17 @@ async fn observations_restrict_windows_regions_and_task_ownership() {
         .as_array()
         .unwrap();
     assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0]["kind"], "window");
     assert!(!resp.to_string().contains("editor"));
     let w = &windows[0]["window_id"];
     let reply = c.call(CROP, json!({"task_id":a,"window_id":w})).await;
     assert_eq!(reply["result"]["structuredContent"]["width"], 100);
+    assert_eq!(reply["result"]["structuredContent"]["bounds"]["x"], -40);
+    assert_eq!(reply["result"]["structuredContent"]["window_id"], *w);
+    let bad = c
+        .call(CROP, json!({"task_id":a,"window_id":w,"format":"bmp"}))
+        .await;
+    assert_eq!(bad["error"]["code"], -32602);
     let scr = c
         .call("common__desktop__screen__observe", json!({"task_id":a}))
         .await;
@@ -185,6 +193,69 @@ async fn observations_restrict_windows_regions_and_task_ownership() {
     assert_eq!(
         denied["result"]["structuredContent"]["code"],
         "TARGET_CHANGED"
+    );
+}
+
+#[tokio::test]
+async fn authorized_batch_replays_response_without_repeating_input() {
+    const BATCH: &str = "common__desktop__actions__execute";
+    let mut c = start(&[
+        "desktop.actions.execute",
+        "desktop.mouse.click",
+        "desktop.keyboard.press",
+    ])
+    .await;
+    let task =
+        c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();
+    let w = c.call(WIN, json!({"task_id":task})).await["result"]["structuredContent"]["windows"][0]
+        ["window_id"]
+        .clone();
+    let img = c.call(CROP, json!({"task_id":task,"window_id":w})).await;
+    let capture = &img["result"]["structuredContent"]["capture_id"];
+    let mut request = json!({"task_id":task,"window_id":w,"space":"capture_px","capture_id":capture,"capture_after":true,"idempotency_key":uuid::Uuid::new_v4(),
+       "actions":[{"action":"click","x":99,"y":2},{"action":"press","key":"enter"}]});
+    for invalid in [
+        json!({"action":"press","key":"invalid"}),
+        json!({"action":"click","x":100,"y":0}),
+        json!({"action":"press","key":"a","window_id":w}),
+        json!({"action":"type","text":"denied"}),
+    ] {
+        let mut bad = request.clone();
+        bad.as_object_mut().unwrap().remove("idempotency_key");
+        bad["actions"][1] = invalid;
+        let reply = c.call(BATCH, bad).await;
+        assert!(
+            reply["error"]["code"] == -32602 || reply["result"]["isError"] == true,
+            "{reply}"
+        );
+    }
+    let ok = c.call(BATCH, request.clone()).await;
+    let result = &ok["result"]["structuredContent"];
+    assert_eq!(result["accepted_events"], json!([3, 2]), "{ok}");
+    assert_eq!(ok["result"]["content"][0]["mimeType"], "image/png");
+    assert_ne!(result["window_id"], w);
+    assert_ne!(&result["capture_id"], capture);
+    let replay = c.call(BATCH, request.clone()).await;
+    assert_eq!(&replay["result"]["structuredContent"], result);
+    request["actions"][0]["x"] = json!(0);
+    assert_eq!(
+        c.call(BATCH, request.clone()).await["error"]["code"],
+        -32602
+    );
+    request.as_object_mut().unwrap().remove("idempotency_key");
+    assert_eq!(
+        c.call(BATCH, request.clone()).await["result"]["structuredContent"]["code"],
+        "TARGET_CHANGED"
+    );
+    request["window_id"] = result["window_id"].clone();
+    assert_eq!(
+        c.call(BATCH, request.clone()).await["result"]["structuredContent"]["code"],
+        "TARGET_CHANGED"
+    );
+    request["capture_id"] = result["capture_id"].clone();
+    assert_eq!(
+        c.call(BATCH, request).await["result"]["structuredContent"]["completed"],
+        2
     );
 }
 

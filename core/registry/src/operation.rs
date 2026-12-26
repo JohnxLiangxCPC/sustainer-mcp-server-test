@@ -11,6 +11,9 @@ enum Field {
     Button,
     UiAction,
     Number,
+    Format,
+    Space,
+    Batch,
 }
 const UI_ACTIONS: &[&str] = &[
     "invoke",
@@ -37,6 +40,22 @@ impl Field {
                 json!({"type":"array","minItems":2,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":16}})
             }
             Self::UiAction => json!({"type":"string","enum":UI_ACTIONS}),
+            Self::Space => {
+                json!({"type":"string","enum":["desktop_px","window_px","capture_px"],"default":"desktop_px"})
+            }
+            Self::Batch => {
+                let variants=STEPS.iter().map(|&(name,op)|{
+                    let mut item=json!({"type":"object","properties":{"action":{"const":name,"type":"string"}},"required":["action"],"additionalProperties":false});
+                    for &(key,kind,required) in op.fields(){
+                        if key=="window_id"{continue}
+                        item["properties"][key]=kind.schema();
+                        if required{item["required"].as_array_mut().unwrap().push(json!(key));}
+                    }
+                    item
+                }).collect::<Vec<_>>();
+                json!({"type":"array","minItems":1,"maxItems":20,"items":{"oneOf":variants}})
+            }
+            Self::Format => json!({"type":"string","enum":["png","jpeg"],"default":"png"}),
             Self::Number => json!({"type":"number"}),
             Self::Button => json!({"type":"string","enum":["left","middle","right"]}),
             Self::Bool => json!({"type":"boolean"}),
@@ -54,6 +73,14 @@ impl Field {
                 (2..=4).contains(&a.len()) && a.iter().all(|s| Self::Text(16).accepts(s))
             }),
             Self::UiAction => v.as_str().is_some_and(|s| UI_ACTIONS.contains(&s)),
+            Self::Space => matches!(v.as_str(), Some("desktop_px" | "window_px" | "capture_px")),
+            Self::Batch => v.as_array().is_some_and(|steps| {
+                (1..=20).contains(&steps.len())
+                    && steps
+                        .iter()
+                        .all(|step| Operation::batch_action(step).is_some())
+            }),
+            Self::Format => matches!(v.as_str(), Some("png" | "jpeg")),
             Self::Number => v.as_f64().is_some_and(f64::is_finite),
             Self::Button => matches!(v.as_str(), Some("left" | "middle" | "right")),
             Self::Bool => v.is_boolean(),
@@ -83,6 +110,7 @@ macro_rules! operations {
 }
 
 operations! {
+    Actions,"desktop.actions.execute","Apply 1–20 authorized inputs to one focused window. Use capture_px with the latest capture_id. Set capture_after for a fresh image. Retry only with the same idempotency_key.",true,&[("window_id",Field::Id,true),("actions",Field::Batch,true),("space",Field::Space,false),("capture_id",Field::Id,false),("capture_after",Field::Bool,false),("format",Field::Format,false),("max_width",Field::Int(1,16384),false),("cursor",Field::Bool,false),("idempotency_key",Field::Id,false)];
     UiTree,"desktop.ui.snapshot","Observe the approved Windows accessibility tree. Returns short-lived elements and supported actions.",false,&[("window_id",Field::Id,true),("max_nodes",Field::Int(1,256),false),("depth",Field::Int(0,16),false)];
     UiSearch,"desktop.ui.search","Search the current snapshot by name, AutomationId or role.",false,&[("window_id",Field::Id,true),("query",Field::Text(256),false),("role",Field::Text(64),false),("limit",Field::Int(1,128),false)];
     UiExpand,"desktop.ui.expand","List the immediate children of an observed element in the snapshot.",false,&[("window_id",Field::Id,true),("element_id",Field::Id,true)];
@@ -124,13 +152,36 @@ operations! {
     Press,"desktop.keyboard.press","Press a named key with optional bounded hold.",true,&[("window_id",Field::Id,true),("key",Field::Text(16),true),("hold_ms",Field::Int(0,3000),false)];
     Hotkey,"desktop.keyboard.hotkey","Press modifiers followed by one key, then release in reverse order.",true,&[("window_id",Field::Id,true),("keys",Field::Keys,true)];
     Observe,"desktop.screen.observe","List displays and cursor in signed physical desktop pixels.",false,&[];
-    Region,"desktop.screen.region","Capture a bounded physical pixel rectangle as PNG.",false,&[("x",POS,true),("y",POS,true),("width",SIZE,true),("height",SIZE,true)];
-    Display,"desktop.screen.display","Capture one display by its recent display_id.",false,&[("display_id",Field::Id,true)];
-    Windows,"desktop.window.list","List visible approved windows. References expire after 30 seconds.",false,&[];
-    Capture,"desktop.window.capture","Capture the visible physical bounds of an observed window.",false,&[("window_id",Field::Id,true)];
+    Region,"desktop.screen.region","Capture a bounded physical pixel rectangle as PNG or JPEG. Optional max_width preserves aspect ratio.",false,&[("x",POS,true),("y",POS,true),("width",SIZE,true),("height",SIZE,true),("format",Field::Format,false),("max_width",Field::Int(1,16384),false),("cursor",Field::Bool,false)];
+    Display,"desktop.screen.display","Capture one display by its recent display_id.",false,&[("display_id",Field::Id,true),("format",Field::Format,false),("max_width",Field::Int(1,16384),false),("cursor",Field::Bool,false)];
+    Windows,"desktop.window.list","List approved windows including native dialogs, menus and owned popups. References expire after 30 seconds.",false,&[];
+    Capture,"desktop.window.capture","Capture the visible physical bounds of an observed window.",false,&[("window_id",Field::Id,true),("format",Field::Format,false),("max_width",Field::Int(1,16384),false),("cursor",Field::Bool,false)];
 }
 
+const STEPS: &[(&str, Operation)] = &[
+    ("move", Operation::Move),
+    ("click", Operation::Click),
+    ("drag", Operation::Drag),
+    ("scroll", Operation::Scroll),
+    ("type", Operation::Type),
+    ("press", Operation::Press),
+    ("hotkey", Operation::Hotkey),
+];
+
 impl Operation {
+    pub fn batch_action(step: &Value) -> Option<Self> {
+        let name = step.get("action")?.as_str()?;
+        let op = STEPS.iter().find(|(s, _)| *s == name)?.1;
+        let map = step.as_object()?;
+        let fields = op.fields();
+        let valid = map
+            .keys()
+            .all(|k| k == "action" || k != "window_id" && fields.iter().any(|f| f.0 == k))
+            && fields.iter().all(|(k, kind, required)| {
+                *k == "window_id" || map.get(*k).map_or(!required, |v| kind.accepts(v))
+            });
+        valid.then_some(op)
+    }
     pub fn ui(self) -> bool {
         matches!(
             self,

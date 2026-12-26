@@ -3,7 +3,7 @@
 //! Rust changes: bounded snapshots and same-account windows. See third_party/noca.
 use super::screen;
 use crate::{
-    Display, PlatformError, Scene, Screenshot, Window,
+    Display, PlatformError, Scene, Window,
     input::{Point, Rect},
 };
 use PlatformError::{SessionUnavailable, TargetChanged};
@@ -153,7 +153,16 @@ pub(super) fn snapshot(hwnd: HWND) -> Option<Window> {
         }
         let mut title = [0u16; 256];
         let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        let mut class = [0u16; 64];
+        let count = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let kind = match String::from_utf16_lossy(&class[..count as usize]).as_str() {
+            "#32770" => "dialog",
+            "#32768" => "menu",
+            _ if !GetWindow(hwnd, GW_OWNER).is_null() => "popup",
+            _ => "window",
+        };
         Some(Window {
+            kind,
             native: hwnd as usize,
             pid,
             created: ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64,
@@ -201,12 +210,15 @@ pub fn scene() -> Result<Scene, PlatformError> {
         windows,
     })
 }
-pub fn capture(rect: Rect) -> Result<Screenshot, PlatformError> {
+pub fn capture(
+    rect: Rect,
+    options: crate::CaptureOptions,
+) -> Result<crate::Rendered, PlatformError> {
     let _dpi = Dpi::enter()?;
     if bounds()?.intersect(rect) != Some(rect) {
         return Err(TargetChanged);
     }
-    screen::capture_rect(Some(rect))
+    screen::capture_rect(Some(rect), options)
 }
 pub fn focus(w: &Window) -> Result<(), PlatformError> {
     let _dpi = Dpi::enter()?;

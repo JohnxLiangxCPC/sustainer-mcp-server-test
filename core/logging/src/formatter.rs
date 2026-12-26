@@ -129,6 +129,7 @@ pub fn line(device: &str, level: Level, r: &Record, now: OffsetDateTime) -> Resu
                     | "common.desktop.ui.inspect"
                     | "common.desktop.ui.read_text"
                     | "common.desktop.ui.action"
+                    | "common.desktop.actions.execute"
                     | "common.filesystem.file.read"
                     | "common.filesystem.file.create"
                     | "common.filesystem.file.edit"

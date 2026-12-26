@@ -1,16 +1,13 @@
 use crate::{
     PlatformError::{self, SessionUnavailable},
     Screenshot,
-    encode::bgra_to_png,
+    encode::render,
 };
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::{RemoteDesktop::*, StationsAndDesktops::*},
-    UI::{
-        HiDpi::*,
-        WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
-    },
+    UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
 pub fn interactive() -> bool {
@@ -85,9 +82,54 @@ impl Drop for Frame {
 }
 
 pub fn capture() -> Result<Screenshot, PlatformError> {
-    capture_rect(None)
+    let r = capture_rect(None, Default::default())?;
+    Ok(Screenshot {
+        png: r.bytes,
+        width: r.width,
+        height: r.height,
+    })
 }
-pub fn capture_rect(region: Option<crate::input::Rect>) -> Result<Screenshot, PlatformError> {
+
+fn draw_pointer(dc: HDC, rect: crate::input::Rect) -> bool {
+    let mut cursor = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut icon = ICONINFO::default();
+    // SAFETY: GetIconInfo gives us two owned bitmaps. The cursor stays shared.
+    unsafe {
+        if GetCursorInfo(&mut cursor) == 0 {
+            return false;
+        }
+        if cursor.flags & CURSOR_SHOWING == 0 {
+            return true;
+        }
+        if GetIconInfo(cursor.hCursor, &mut icon) == 0 {
+            return false;
+        }
+        let x = cursor
+            .ptScreenPos
+            .x
+            .saturating_sub(rect.x)
+            .saturating_sub(icon.xHotspot as i32);
+        let y = cursor
+            .ptScreenPos
+            .y
+            .saturating_sub(rect.y)
+            .saturating_sub(icon.yHotspot as i32);
+        let drawn = DrawIconEx(dc, x, y, cursor.hCursor, 0, 0, 0, null_mut(), DI_NORMAL);
+        for bitmap in [icon.hbmMask, icon.hbmColor] {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+        }
+        drawn != 0
+    }
+}
+pub fn capture_rect(
+    region: Option<crate::input::Rect>,
+    options: crate::CaptureOptions,
+) -> Result<crate::Rendered, PlatformError> {
     if !interactive() {
         return Err(SessionUnavailable);
     }
@@ -164,13 +206,14 @@ pub fn capture_rect(region: Option<crate::input::Rect>) -> Result<Screenshot, Pl
                 r.y,
                 SRCCOPY | CAPTUREBLT,
             ) == 0
+            || (options.cursor && !draw_pointer(frame.memory, r))
             || GdiFlush() == 0
             || !interactive()
         {
             return Err(SessionUnavailable);
         }
         let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), len);
-        bgra_to_png(pixels, w as u32, h as u32)
+        render(pixels, w as u32, h as u32, options)
     }
 }
 

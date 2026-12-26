@@ -37,6 +37,24 @@ impl Shell {
             let sys = PathBuf::from(std::env::var_os("SystemRoot").ok_or(ProgramFailed)?)
                 .join("System32");
             path.push(sys.clone());
+            if matches!(name, "powershell" | "pwsh") {
+                // env_clear also removes the PowerShell installation search paths.
+                // Limit auto-loading to modules shipped next to the approved shell.
+                let home = program.executable.parent().ok_or(ProgramFailed)?;
+                path.push(home.to_owned());
+                cmd.env("PSModulePath", home.join("Modules"));
+                for key in [
+                    "ProgramFiles",
+                    "ProgramData",
+                    "USERPROFILE",
+                    "LOCALAPPDATA",
+                    "APPDATA",
+                ] {
+                    if let Some(value) = std::env::var_os(key) {
+                        cmd.env(key, value);
+                    }
+                }
+            }
             cmd.env("ComSpec", sys.join("cmd.exe")).env("PROMPT", "$H");
         }
         #[cfg(target_os = "linux")]
@@ -124,7 +142,7 @@ impl Shell {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 let enc = STANDARD.encode(script);
                 format!(
-                    "$ProgressPreference='SilentlyContinue'; [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ $mcpCode = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}'))); [Console]::Error.WriteLine('parsed'); $null | . $mcpCode | ForEach-Object {{ [Console]::Out.WriteLine($_) }}; $mcpOk=$?; [Console]::Error.WriteLine('done'); $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
+                    "$ProgressPreference='SilentlyContinue'; [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}')))) | ForEach-Object {{ [Console]::Out.WriteLine($_) }}; $mcpOk=$?; $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
                 )
             }
             _ => {
@@ -148,13 +166,6 @@ impl Shell {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 _ => return Err("closed"),
             };
-            #[cfg(all(test, windows))]
-            if name == "powershell" {
-                eprintln!(
-                    "test stream {index} {:?}",
-                    String::from_utf8_lossy(&data[..data.len().min(256)])
-                );
-            }
             if data.is_empty() {
                 return Err("closed");
             }

@@ -16,6 +16,19 @@ pub enum DesktopCapability {
     PhysicalInput,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureOptions {
+    pub jpeg: bool,
+    pub max_width: Option<u32>,
+    pub cursor: bool,
+}
+
+pub struct Rendered {
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug)]
 pub struct Screenshot {
     pub png: Vec<u8>,
@@ -45,6 +58,7 @@ pub struct Display {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Window {
     pub native: usize,
+    pub kind: &'static str,
     pub pid: u32,
     pub created: u64,
     pub executable: String,

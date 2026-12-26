@@ -248,8 +248,13 @@ impl TaskContext {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolOutput {
+    Picture {
+        bytes: Vec<u8>,
+        mime: &'static str,
+        data: Value,
+    },
     Text(String),
     Data(Value),
     Image {

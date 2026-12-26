@@ -35,6 +35,12 @@ fn response(reply: Reply) -> Result<CallToolResponse, ErrorData> {
             out.structured_content = Some(json!({"text":text,"bytes":text.len()}));
             out
         }
+        Ok(Output::Application(ToolOutput::Picture { bytes, mime, data })) => {
+            let mut out =
+                CallToolResult::success(vec![ContentBlock::image(STANDARD.encode(bytes), mime)]);
+            out.structured_content = Some(data);
+            out
+        }
         Ok(Output::Application(ToolOutput::Image { png, width, height })) => {
             let mut out = CallToolResult::success(vec![ContentBlock::image(
                 STANDARD.encode(png),

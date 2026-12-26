@@ -57,8 +57,11 @@ timeout_secs = 5
 "@
     [IO.File]::WriteAllText("$root\command.toml", $profiles)
     Set-FixtureAcl "$root\command.toml" '(R)'
-    $automation = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "system.application.launch", "system.application.status", "desktop.screen.observe", "desktop.window.list", "desktop.window.capture", "desktop.mouse.click", "desktop.keyboard.type", "desktop.ui.snapshot", "desktop.ui.search", "desktop.ui.read_text", "desktop.ui.action"') + @"
+    $automation = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "system.application.launch", "system.application.status", "desktop.screen.observe", "desktop.window.list", "desktop.window.capture", "desktop.mouse.click", "desktop.keyboard.type", "desktop.ui.snapshot", "desktop.ui.search", "desktop.ui.read_text", "desktop.ui.action", "desktop.actions.execute", "terminal.session.create", "terminal.command.execute", "terminal.session.close", "transfer.upload.begin", "transfer.upload.chunk", "transfer.upload.finish", "transfer.download.chunk"') + @"
 
+isolated_terminal = true
+workspace_root = '$root\temp'
+terminal_shells = {cmd = 'C:\Windows\System32\cmd.exe'}
 isolated_desktop = true
 desktop_programs = ['$root\bin\edit.exe']
 
@@ -169,7 +172,7 @@ working_directory = '$root\bin'
     }
     if ((Get-Item "$root\shadow\audit.log").Length -ne 0) { throw 'Unexpected shadow write' }
     Write-Output 'Verified real UIA snapshot, edit search, set_text and read_text over MCP.'
-    Write-Output 'MCP application launch, window capture, click, replay denial and observed text verified.'
+    Write-Output 'MCP upload, CMD artifact, download, scaled JPEG, batch replay, UIA and physical edit verified.'
     Write-Output 'Windows trusted command and writable working directory rejection verified.'
     Write-Output 'Protected identity, date, storage and terminal simulations verified.'
     Write-Output 'Windows rotation, cancellation, expiry, correlation, recovery and rejected startup verified.'

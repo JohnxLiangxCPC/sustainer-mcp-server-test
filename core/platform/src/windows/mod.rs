@@ -18,7 +18,19 @@ impl DesktopBackend for Windows {
         visual::scene()
     }
     fn capture_rect(&self, rect: crate::input::Rect) -> Result<Screenshot, PlatformError> {
-        visual::capture(rect)
+        let r = visual::capture(rect, Default::default())?;
+        Ok(Screenshot {
+            png: r.bytes,
+            width: r.width,
+            height: r.height,
+        })
+    }
+    fn render_rect(
+        &self,
+        rect: crate::input::Rect,
+        options: crate::CaptureOptions,
+    ) -> Result<crate::Rendered, PlatformError> {
+        visual::capture(rect, options)
     }
     fn focus(&self, w: &crate::Window) -> Result<(), PlatformError> {
         visual::focus(w)

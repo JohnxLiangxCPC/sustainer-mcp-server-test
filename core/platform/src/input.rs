@@ -133,6 +133,10 @@ fn key(name: &str) -> Result<u16, PlatformError> {
     Ok(code)
 }
 impl Action {
+    /// Check the entire event plan before any member of a batch is sent.
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        self.plan().map(|_| ())
+    }
     fn plan(&self) -> Result<Batches, PlatformError> {
         use Event::*;
         let mut batch = Vec::new();

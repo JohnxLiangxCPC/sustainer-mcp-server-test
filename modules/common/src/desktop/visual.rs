@@ -1,4 +1,5 @@
 //! Short-lived references bind each operation to a task and a native generation.
+mod batch;
 mod semantic;
 use super::error;
 use mcp_platform::{
@@ -61,6 +62,7 @@ struct Observations {
     displays: Vec<Reference<Display>>,
     windows: Vec<Reference<Window>>,
     ui: semantic::Snapshot,
+    views: Vec<Reference<batch::Viewport>>,
 }
 struct Visual {
     spec: ToolSpec,
@@ -194,6 +196,9 @@ impl Tool for Visual {
             .observed
             .lock()
             .map_err(|_| ToolError::UnknownOutcome)?;
+        if op == Op::Actions {
+            return batch::once(ctx, &args, || self.batch(ctx, &mut seen, &args, &programs));
+        }
         let scene = self.platform.scene().map_err(error)?;
         let crop = match op {
             Op::UiTree
@@ -207,6 +212,7 @@ impl Tool for Visual {
                     return Err(ToolError::TargetChanged);
                 }
                 if op.mutates() {
+                    seen.views.clear();
                     seen.windows.clear()
                 }
                 return seen
@@ -214,7 +220,8 @@ impl Tool for Visual {
                     .execute(&self.platform, ctx, &w, op, &args)
                     .map(ToolOutput::Data);
             }
-            Op::SessionCreate
+            Op::Actions
+            | Op::SessionCreate
             | Op::SessionList
             | Op::SessionClose
             | Op::Execute
@@ -254,6 +261,7 @@ impl Tool for Visual {
                 ));
             }
             Op::Windows => {
+                seen.views.clear();
                 seen.ui = Default::default();
                 seen.windows = scene
                     .windows
@@ -261,7 +269,7 @@ impl Tool for Visual {
                     .filter(|w| approved(w, &programs))
                     .map(|w| Reference::new(ctx, w))
                     .collect();
-                let list=seen.windows.iter().map(|r|json!({"window_id":r.id.to_string(),"bounds":rect(r.target.bounds),"title":r.target.title,"focused":r.target.focused,"dpi":r.target.dpi})).collect::<Vec<_>>();
+                let list=seen.windows.iter().map(|r|json!({"window_id":r.id.to_string(),"bounds":rect(r.target.bounds),"kind":r.target.kind,"title":r.target.title,"focused":r.target.focused,"dpi":r.target.dpi})).collect::<Vec<_>>();
                 return Ok(ToolOutput::Data(
                     json!({"windows":list,"expires_in_ms":TTL.as_millis()}),
                 ));
@@ -292,6 +300,7 @@ impl Tool for Visual {
                     return Err(ToolError::TargetChanged);
                 }
                 // Any change invalidates sibling window references from this observation.
+                seen.views.clear();
                 seen.windows.clear();
                 seen.ui = Default::default();
                 if ctx.cancelled() {
@@ -330,17 +339,61 @@ impl Tool for Visual {
         if ctx.cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let image = self.platform.capture_rect(crop).map_err(error)?;
+        let output = self.picture(
+            ctx,
+            &mut seen,
+            crop,
+            &args,
+            json!({"window_id":args["window_id"]}),
+        )?;
         if op == Op::Capture {
             let w = resolve(&mut seen.windows, ctx, &args["window_id"], false)?;
             if !self.platform.scene().map_err(error)?.windows.contains(&w) {
                 return Err(ToolError::TargetChanged);
             }
         }
-        Ok(ToolOutput::Image {
-            png: image.png,
-            width: image.width,
-            height: image.height,
+        Ok(output)
+    }
+}
+
+impl Visual {
+    fn picture(
+        &self,
+        ctx: &TaskContext,
+        seen: &mut Observations,
+        crop: Rect,
+        args: &Value,
+        mut data: Value,
+    ) -> Result<ToolOutput, ToolError> {
+        let options = mcp_platform::CaptureOptions {
+            jpeg: args["format"] == "jpeg",
+            max_width: args["max_width"].as_u64().map(|n| n as u32),
+            cursor: args["cursor"].as_bool().unwrap_or(false),
+        };
+        let image = self.platform.render_rect(crop, options).map_err(error)?;
+        let view = Reference::new(
+            ctx,
+            batch::Viewport {
+                bounds: crop,
+                width: image.width,
+                height: image.height,
+                window: data["window_id"].clone(),
+            },
+        );
+        data["capture_id"] = json!(view.id);
+        seen.views = vec![view];
+        data["width"] = json!(image.width);
+        data["height"] = json!(image.height);
+        data["bounds"] = rect(crop);
+        let mime = if options.jpeg {
+            "image/jpeg"
+        } else {
+            "image/png"
+        };
+        Ok(ToolOutput::Picture {
+            bytes: image.bytes,
+            mime,
+            data,
         })
     }
 }

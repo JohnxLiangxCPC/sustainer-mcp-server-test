@@ -312,6 +312,24 @@ impl Policy {
                 });
             }
             Request::Operation(op, args) => {
+                use mcp_registry::Operation;
+                if op == Operation::Actions {
+                    let require = |step: Operation| {
+                        self.allowed
+                            .contains_key(&step.id().replace('.', "__"))
+                            .then_some(())
+                            .ok_or(PathDenied)
+                    };
+                    for step in args["actions"]
+                        .as_array()
+                        .ok_or(ToolError::InvalidArguments)?
+                    {
+                        require(Operation::batch_action(step).ok_or(ToolError::InvalidArguments)?)?;
+                    }
+                    if args["capture_after"] == true {
+                        require(Operation::Capture)?;
+                    }
+                }
                 return Ok(ValidatedArgs::Desktop {
                     op,
                     args,

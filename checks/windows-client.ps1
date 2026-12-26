@@ -48,7 +48,7 @@ try {
         $names = @($tools | ForEach-Object { $_.name })
         $expected = if ($variant -eq 'disabled') {4} else {5}
         if ($variant -eq 'command') { $expected += 1 }
-        if ($variant -eq 'automation') { $expected += 11 }
+        if ($variant -eq 'automation') { $expected += 19 }
         $capture = 'common__desktop__screen__capture'
         $live = $variant -eq 'auto' -and $names -contains $capture
         if ($live) { $expected += 1 }
@@ -64,6 +64,23 @@ try {
             if ($cmd.isError -or $cmd.structuredContent.exit_code -ne 0 -or $cmd.structuredContent.stdout.Trim() -ne 'synthetic-marker') { throw 'Command output' }
         }
         if ($variant -eq 'automation') {
+            $stage = 'binary upload'
+            $up = (Invoke-FixtureRpc 'tools/call' @{name='common__transfer__upload__begin';arguments=@{task_id=$id;path='project/source.bin';size=4}}).structuredContent.upload_id
+            if (-not $up) {throw 'Begin failed'}
+            $chunk = Invoke-FixtureRpc 'tools/call' @{name='common__transfer__upload__chunk';arguments=@{task_id=$id;upload_id=$up;offset=0;data='AAEC/w=='}}
+            if ($chunk.structuredContent.next_offset -ne 4) {throw 'Chunk failed'}
+            $published = Invoke-FixtureRpc 'tools/call' @{name='common__transfer__upload__finish';arguments=@{task_id=$id;upload_id=$up}}
+            if ($published.isError) {throw 'Upload failed'}
+            $stage = 'isolated terminal'
+            $sid = (Invoke-FixtureRpc 'tools/call' @{name='common__terminal__session__create';arguments=@{task_id=$id;shell='cmd'}}).structuredContent.session_id
+            if (-not $sid) {throw 'Session failed'}
+            $build = Invoke-FixtureRpc 'tools/call' @{name='common__terminal__command__execute';arguments=@{task_id=$id;session_id=$sid;command='copy /b project\source.bin artifact.bin';timeout_secs=5}}
+            if ($build.structuredContent.exit_code -ne 0) {throw 'Artifact failed'}
+            $closed = Invoke-FixtureRpc 'tools/call' @{name='common__terminal__session__close';arguments=@{task_id=$id;session_id=$sid}}
+            if ($closed.structuredContent.state -ne 'closed') {throw 'Session cleanup failed'}
+            $stage = 'download'
+            $chunk = Invoke-FixtureRpc 'tools/call' @{name='common__transfer__download__chunk';arguments=@{task_id=$id;path='artifact.bin';offset=0}}
+            if ($chunk.structuredContent.data -ne 'AAEC/w==') {throw 'Download mismatch'}
             $stage = 'automation application launch'
             $app = @{task_id=$id;profile='editor'}
             $a = Invoke-FixtureRpc 'tools/call' @{name='common__system__application__launch';arguments=$app}
@@ -83,6 +100,15 @@ try {
             $stage = 'window capture'
             $crop = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__window__capture';arguments=@{task_id=$id;window_id=$w.window_id}}
             if ($crop.content[0].mimeType -ne 'image/png' -or $crop.structuredContent.width -ne $w.bounds.width) {throw 'Crop failed'}
+            $stage = 'scaled JPEG'
+            $small = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__window__capture';arguments=@{task_id=$id;window_id=$w.window_id;max_width=160;format='jpeg';cursor=$true}}
+            if ($small.content[0].mimeType -ne 'image/jpeg' -or $small.structuredContent.width -ne 160 -or -not $small.content[0].data.StartsWith('/9j/')) {throw 'JPEG failed'}
+            $stage = 'scaled batch click and replay'
+            $batch = @{name='common__desktop__actions__execute';arguments=@{task_id=$id;window_id=$w.window_id;space='capture_px';capture_id=$small.structuredContent.capture_id;capture_after=$true;idempotency_key=[guid]::NewGuid().ToString();actions=@(@{action='click';x=40;y=12})}}
+            $result = Invoke-FixtureRpc 'tools/call' $batch
+            $replay = Invoke-FixtureRpc 'tools/call' $batch
+            if ($result.structuredContent.completed -ne 1 -or $result.content[0].mimeType -ne 'image/png' -or $result.structuredContent.capture_id -ne $replay.structuredContent.capture_id) {throw 'Recapture failed'}
+            $w = (Invoke-FixtureRpc 'tools/call' $list).structuredContent.windows[0]
             $stage = 'physical click'
             $click = @{name='common__desktop__mouse__click';arguments=@{task_id=$id;window_id=$w.window_id;x=($w.bounds.x + 60);y=($w.bounds.y + 30)}}
             if ((Invoke-FixtureRpc 'tools/call' $click).structuredContent.accepted_events -ne 3) {throw 'Click failed'}

@@ -9,6 +9,21 @@ pub trait DesktopBackend: Send + Sync {
     fn capture_rect(&self, _rect: crate::input::Rect) -> Result<Screenshot, PlatformError> {
         Err(PlatformError::PlatformUnsupported)
     }
+    fn render_rect(
+        &self,
+        rect: crate::input::Rect,
+        options: crate::CaptureOptions,
+    ) -> Result<crate::Rendered, PlatformError> {
+        if options != crate::CaptureOptions::default() {
+            return Err(PlatformError::PlatformUnsupported);
+        }
+        let shot = self.capture_rect(rect)?;
+        Ok(crate::Rendered {
+            bytes: shot.png,
+            width: shot.width,
+            height: shot.height,
+        })
+    }
     fn focus(&self, _window: &crate::Window) -> Result<(), PlatformError> {
         Err(PlatformError::PlatformUnsupported)
     }

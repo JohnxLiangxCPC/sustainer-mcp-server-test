@@ -118,6 +118,14 @@ impl PlatformHandle {
         self.require(DesktopCapability::Visual)?;
         self.backend()?.capture_rect(rect)
     }
+    pub fn render_rect(
+        &self,
+        rect: input::Rect,
+        options: CaptureOptions,
+    ) -> Result<Rendered, PlatformError> {
+        self.require(DesktopCapability::Visual)?;
+        self.backend()?.render_rect(rect, options)
+    }
     pub fn focus(&self, window: &Window) -> Result<(), PlatformError> {
         self.require(DesktopCapability::PhysicalInput)?;
         self.backend()?.focus(window)
