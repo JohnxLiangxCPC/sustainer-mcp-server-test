@@ -50,7 +50,14 @@ impl Shell {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "while ($null -ne ($mcpFrame = [Console]::In.ReadLine())) { . ([ScriptBlock]::Create($mcpFrame)) }",
+                concat!(
+                    "$mcpIn = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::ASCII); ",
+                    "$mcpOut = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), [Text.UTF8Encoding]::new($false)); ",
+                    "$mcpErr = [IO.StreamWriter]::new([Console]::OpenStandardError(), [Text.UTF8Encoding]::new($false)); ",
+                    "$mcpOut.AutoFlush = $true; $mcpErr.AutoFlush = $true; ",
+                    "[Console]::SetOut($mcpOut); [Console]::SetError($mcpErr); ",
+                    "while ($null -ne ($mcpFrame = $mcpIn.ReadLine())) { . ([ScriptBlock]::Create($mcpFrame)) }"
+                ),
             ],
             "bash" => &["--noprofile", "--norc"],
             "sh" | "dash" => &[],
@@ -117,7 +124,7 @@ impl Shell {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 let enc = STANDARD.encode(script);
                 format!(
-                    "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}')))) | Out-Default; $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($?) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
+                    "$ProgressPreference='SilentlyContinue'; [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}')))) | Out-String -Stream | ForEach-Object {{ [Console]::Out.WriteLine($_) }}; $mcpOk=$?; $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
                 )
             }
             _ => {
@@ -141,6 +148,13 @@ impl Shell {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 _ => return Err("closed"),
             };
+            #[cfg(all(test, windows))]
+            if name == "powershell" {
+                eprintln!(
+                    "test stream {index} {:?}",
+                    String::from_utf8_lossy(&data[..data.len().min(256)])
+                );
+            }
             if data.is_empty() {
                 return Err("closed");
             }
