@@ -40,6 +40,23 @@ try {
     $cfg = (Get-Content -Raw examples/windows.toml).Replace('C:\Fixture',$root).Replace('1048576','6').Replace(', "desktop.screen.capture"','')
     [IO.File]::WriteAllText("$root\config.toml", $cfg)
     Set-FixtureAcl "$root\config.toml" '(R)'
+    foreach ($variant in @('none', 'disabled', 'x11')) {
+        $copy = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "desktop.screen.capture"')
+        if ($variant -eq 'disabled') {
+            $copy = $copy.Replace('enabled = true','enabled = false')
+        } else {
+            $copy = $copy.Replace('backend = "auto"', ('backend = "' + $variant + '"'))
+        }
+        [IO.File]::WriteAllText("$root\$variant.toml", $copy)
+        Set-FixtureAcl "$root\$variant.toml" '(R)'
+    }
+    New-Item -ItemType Directory "$root\check" | Out-Null
+    New-Item -ItemType Directory "$root\check\empty" | Out-Null
+    [IO.File]::WriteAllText("$root\check\fixture",'marker')
+    Set-FixtureAcl "$root\check" '(RX)'
+    Set-FixtureAcl "$root\check\empty" '(RX)'
+    Set-FixtureAcl "$root\check\fixture" '(AD,RA,RC,S)'
+    $created = (Get-Item "$root\check").CreationTimeUtc
     [IO.File]::WriteAllText("$root\Input\bom.txt",'R1,10k')
     [IO.File]::WriteAllText("$root\Input\oversized.txt",'R1,10k!')
     New-Item -ItemType SymbolicLink -Path "$root\Input\outside-link" -Target "$root\config.toml" | Out-Null
@@ -58,7 +75,13 @@ try {
             if (-not $event.request_id -or $line -match 'R1,10k|bom\.txt|outside-link|C:\\') {throw 'Journal contract failed'}
         }
     }
-    Write-Output 'Windows protected service and all four streams verified.'
+    if ((Get-Item "$root\check").CreationTimeUtc -ne $created -or [IO.File]::ReadAllText("$root\check\fixture") -ne 'marker') {
+        throw 'Isolated ACL fixture changed'
+    }
+    if (-not (Select-String -Path "$root\logs\system.log" -Quiet -SimpleMatch 'PLATFORM_UNSUPPORTED')) {
+        throw 'Missing platform warning'
+    }
+    Write-Output 'Windows protected service, four policies, six OS denials and all four streams verified.'
 } finally {
     Remove-LocalUser -SID $account.SID
     $secret.Dispose()
