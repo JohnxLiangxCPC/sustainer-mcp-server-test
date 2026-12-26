@@ -178,6 +178,17 @@ async fn upload_build_execute_and_download() {
         br#"fn main(){std::fs::write("artifact.bin",[0,1,2,255]).unwrap();}"#,
     )
     .await;
+    put(
+        &mut c,
+        &id,
+        "project/Cargo.toml",
+        br#"[package]
+name = "mcp_fixture"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .await;
     let sid = call(&mut c, &id, SessionCreate, json!({"shell":"sh"})).await["session_id"].clone();
     assert_eq!(
         call(&mut c, &id, SessionList, json!({})).await["sessions"][0]["session_id"],
@@ -204,7 +215,7 @@ async fn upload_build_execute_and_download() {
     .await;
     assert_eq!(a["exit_code"], 1);
     assert_eq!(a["stderr"], "err");
-    let run=call(&mut c,&id,Async,json!({"session_id":sid,"command":"printf '%s' \"$TEST_LABEL\"; rustc src/main.rs -o demo && ./demo"})).await;
+    let run=call(&mut c,&id,Async,json!({"session_id":sid,"command":"printf '%s' \"$TEST_LABEL\"; rustc src/main.rs -o demo && ./demo && cargo build --offline --quiet && cp target/debug/mcp_fixture dist.bin"})).await;
     let op = json!({"session_id":sid,"operation_id":run["operation_id"]});
     for _ in 0..200 {
         if call(&mut c, &id, JobStatus, op.clone()).await["state"] != "running" {
@@ -223,6 +234,47 @@ async fn upload_build_execute_and_download() {
     )
     .await;
     assert_eq!(data["data"], "AAEC/w==");
+    // Cargo may hard-link its binary to target/debug/deps. Publish a new
+    // single-link file for the transfer policy, without loosening path checks.
+    let executable = call(&mut c, &id, Digest, json!({"path":"project/dist.bin"})).await;
+    assert!(executable["size"].as_u64().unwrap() > 0);
+    let prefix = call(
+        &mut c,
+        &id,
+        Download,
+        json!({"path":"project/dist.bin","offset":0,"length":4}),
+    )
+    .await;
+    assert_eq!(
+        STANDARD.decode(prefix["data"].as_str().unwrap()).unwrap(),
+        b"\x7fELF"
+    );
+    let noisy = call(
+        &mut c,
+        &id,
+        Execute,
+        json!({"session_id":sid,"command":"printf '%070000d' 0; printf '%070000d' 1 >&2"}),
+    )
+    .await;
+    assert_eq!(noisy["truncated"], true);
+    assert_eq!(noisy["stdout"].as_str().unwrap().len(), 65536);
+    assert_eq!(noisy["stderr"].as_str().unwrap().len(), 65536);
+    let clean = call(
+        &mut c,
+        &id,
+        Execute,
+        json!({"session_id":sid,"command":"printf next"}),
+    )
+    .await;
+    assert_eq!(clean["stdout"], "next");
+    assert_eq!(clean["stderr"], "");
+    let stale = c
+        .call(
+            "common__terminal__command__output",
+            json!({"task_id":id,"session_id":sid,"operation_id":noisy["operation_id"]}),
+        )
+        .await;
+    assert_eq!(stale["result"]["structuredContent"]["code"], "PATH_DENIED");
     call(&mut c, &id, SessionClose, json!({"session_id":sid})).await;
     assert_eq!(
         call(&mut c, &id, SessionList, json!({})).await["sessions"],
@@ -296,4 +348,17 @@ async fn sessions_require_opt_in_and_stop_on_cancel_timeout_and_finish() {
         "completed"
     );
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    let later =
+        c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();
+    assert_eq!(
+        call(&mut c, &later, SessionList, json!({})).await["sessions"],
+        json!([])
+    );
+    let reuse = c
+        .call(
+            "common__terminal__command__execute",
+            json!({"task_id":later,"session_id":session,"command":"printf stale"}),
+        )
+        .await;
+    assert_eq!(reuse["result"]["structuredContent"]["code"], "PATH_DENIED");
 }

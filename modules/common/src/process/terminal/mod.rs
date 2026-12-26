@@ -158,7 +158,11 @@ pub(super) fn register(r: &mut ToolRegistry) -> Result<(), RegistryError> {
             id: op.id(),
             description: op.description(),
             read_only: !op.mutates(),
-            timeout: Duration::from_secs(if op == Op::Execute { 1810 } else { 30 }),
+            timeout: Duration::from_secs(match op {
+                Op::Execute => 1810,
+                Op::GetDir | Op::SetDir => 75,
+                _ => 30,
+            }),
             input: Input::Operation(op),
             output_schema: json!({"type":"object"}),
         }))?;
@@ -174,87 +178,133 @@ impl Tool for Terminal {
         ctx: &TaskContext,
         validated: ValidatedArgs,
     ) -> Result<ToolOutput, ToolError> {
-        let ValidatedArgs::Terminal {
-            op,
-            args,
-            mut root,
-            shell,
-            path,
-        } = validated
-        else {
-            return Err(InvalidArguments);
-        };
-        if self.0.input != Input::Operation(op) {
+        if !matches!(&validated,ValidatedArgs::Terminal{op,..} if self.0.input==Input::Operation(*op))
+        {
             return Err(InvalidArguments);
         }
-        ctx.with_state(|sessions:&mut Sessions|{
-            if op==Op::SessionCreate{
-                if sessions.len()>=4{return Err(ResourceBusy)}
-                let name=args["shell"].as_str().ok_or(InvalidArguments)?;
-                let shell=Shell::start(name,shell.as_deref().ok_or(PathDenied)?,root.path(),&path)?;
-                let id=Uuid::new_v4();
-                sessions.insert(id,Session{name:name.into(),shell:Some(shell),worker:None,latest:None});
-                return Ok(json!({"session_id":id,"shell":name,"state":"ready"}))
-            }
-            if op==Op::SessionList{
-                let mut list=vec![];
-                for (id,s) in sessions{
-                    let state=if s.busy(){"running"}else{s.reap()?;if s.shell.is_some(){"ready"}else{"closed"}};
-                    list.push(json!({"session_id":id,"shell":s.name,"state":state,"operation_id":s.latest.as_ref().map(|j|j.id)}));
-                }
-                return Ok(json!({"sessions":list}))
-            }
-            let id=key(&args,"session_id")?;
-            if op==Op::SessionClose{
-                drop(sessions.remove(&id).ok_or(PathDenied)?);
-                return Ok(json!({"state":"closed"}))
-            }
-            let s=sessions.get_mut(&id).ok_or(PathDenied)?;
-            match op{
-                Op::Execute|Op::Async=>{
-                    let script=args["command"].as_str().ok_or(InvalidArguments)?;
-                    s.run(ctx,script.into(),op==Op::Execute,args["timeout_secs"].as_u64().unwrap_or(120))
-                }
-                Op::GetDir|Op::SetDir=>{
-                    let target=if op==Op::SetDir{
-                        let rel=args["path"].as_str().ok_or(InvalidArguments)?;
-                        if rel!="."{for part in rel.split('/'){root=root.child(part,false)?;}}
-                        Some(root.path().to_str().ok_or(PathDenied)?)
-                    }else{None};
-                    let script=directory_script(&s.name,target)?;
-                    let value=s.run(ctx,script,true,10)?;
-                    if value["exit_code"]!=0{return Err(ProgramFailed)}
-                    Ok(json!({"path":value["stdout"].as_str().unwrap_or_default().trim_end_matches(['\r','\n'])}))
-                }
-                Op::Output|Op::JobStatus|Op::Cancel=>{
-                    let op_id=key(&args,"operation_id")?;
-                    let job=s.latest.as_ref().filter(|j|j.id==op_id).ok_or(PathDenied)?.clone();
-                    if op==Op::Cancel {
-                        job.stop.store(true,Ordering::Release);
-                        if let Some(worker)=s.worker.take(){s.shell=worker.join().map_err(|_|ToolError::UnknownOutcome)?}
+        ctx.with_state(|sessions| execute(ctx, validated, sessions))
+            .map(ToolOutput::Data)
+    }
+}
+
+fn execute(
+    ctx: &TaskContext,
+    validated: ValidatedArgs,
+    sessions: &mut Sessions,
+) -> Result<Value, ToolError> {
+    let ValidatedArgs::Terminal {
+        op,
+        args,
+        mut root,
+        shell,
+        path,
+    } = validated
+    else {
+        return Err(InvalidArguments);
+    };
+
+    if op == Op::SessionCreate {
+        if sessions.len() >= 4 {
+            return Err(ResourceBusy);
+        }
+        let name = args["shell"].as_str().ok_or(InvalidArguments)?;
+        let shell = Shell::start(
+            name,
+            shell.as_deref().ok_or(PathDenied)?,
+            root.path(),
+            &path,
+        )?;
+        let id = Uuid::new_v4();
+        sessions.insert(
+            id,
+            Session {
+                name: name.into(),
+                shell: Some(shell),
+                worker: None,
+                latest: None,
+            },
+        );
+        return Ok(json!({"session_id":id,"shell":name,"state":"ready"}));
+    }
+    if op == Op::SessionList {
+        let mut list = vec![];
+        for (id, s) in sessions {
+            let state = if s.busy() {
+                "running"
+            } else {
+                s.reap()?;
+                if s.shell.is_some() { "ready" } else { "closed" }
+            };
+            list.push(json!({"session_id":id,"shell":s.name,"state":state,"operation_id":s.latest.as_ref().map(|j|j.id)}));
+        }
+        return Ok(json!({"sessions":list}));
+    }
+    let id = key(&args, "session_id")?;
+    if op == Op::SessionClose {
+        drop(sessions.remove(&id).ok_or(PathDenied)?);
+        return Ok(json!({"state":"closed"}));
+    }
+    let s = sessions.get_mut(&id).ok_or(PathDenied)?;
+    match op {
+        Op::Execute | Op::Async => {
+            let script = args["command"].as_str().ok_or(InvalidArguments)?;
+            s.run(
+                ctx,
+                script.into(),
+                op == Op::Execute,
+                args["timeout_secs"].as_u64().unwrap_or(120),
+            )
+        }
+        Op::GetDir | Op::SetDir => {
+            let target = if op == Op::SetDir {
+                let rel = args["path"].as_str().ok_or(InvalidArguments)?;
+                if rel != "." {
+                    for part in rel.split('/') {
+                        root = root.child(part, false)?;
                     }
-                    Ok(job.snapshot(op==Op::Output))
                 }
-                _=>Err(InvalidArguments)
+                Some(root.path().to_str().ok_or(PathDenied)?)
+            } else {
+                None
+            };
+            let script = directory_script(&s.name, target)?;
+            // A cold Windows PowerShell module load can take over 30 seconds.
+            let seconds = if matches!(s.name.as_str(), "powershell" | "pwsh") {
+                60
+            } else {
+                10
+            };
+            let value = s.run(ctx, script, true, seconds)?;
+            if value["exit_code"] != 0 {
+                return Err(ProgramFailed);
             }
-        }).map(ToolOutput::Data)
+            Ok(
+                json!({"path":value["stdout"].as_str().unwrap_or_default().trim_end_matches(['\r','\n'])}),
+            )
+        }
+        Op::Output | Op::JobStatus | Op::Cancel => {
+            let op_id = key(&args, "operation_id")?;
+            let job = s
+                .latest
+                .as_ref()
+                .filter(|j| j.id == op_id)
+                .ok_or(PathDenied)?
+                .clone();
+            if op == Op::Cancel {
+                job.stop.store(true, Ordering::Release);
+                if let Some(worker) = s.worker.take() {
+                    s.shell = worker.join().map_err(|_| ToolError::UnknownOutcome)?
+                }
+            }
+            Ok(job.snapshot(op == Op::Output))
+        }
+        _ => Err(InvalidArguments),
     }
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn windows_shells_preserve_variables_and_exit_codes() {
-    thread::scope(|scope| {
-        for variant in [
-            "stock", "string", "buffer", "direct", "location", "host", "native", "expr", "pwsh",
-        ] {
-            scope.spawn(move || windows_probe(variant));
-        }
-    });
-}
-
-#[cfg(all(test, windows))]
-fn windows_probe(variant: &str) {
     let ctx = TaskContext::new(Uuid::new_v4());
     let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
     for (name, exe, init, read) in [
@@ -271,43 +321,47 @@ fn windows_probe(variant: &str) {
             "Write-Output $env:TEST_LABEL",
         ),
     ] {
-        if name == "cmd" {
-            continue;
-        }
         let p = Program {
-            executable: if variant == "pwsh" {
-                PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")
-            } else {
-                root.join(exe)
-            },
+            executable: root.join(exe),
             cwd: root.clone(),
             args: vec![],
             timeout: Duration::ZERO,
         };
-        let shell = Shell::start(variant, &p, &root, &[]).unwrap();
+        let shell = Shell::start(name, &p, &root, &[]).unwrap();
         let mut s = Session {
-            name: variant.into(),
+            name: name.into(),
             shell: Some(shell),
             worker: None,
             latest: None,
         };
-        for command in [init, read] {
-            let alt = if command == read {
-                match variant {
-                    "location" => "(Get-Location).Path",
-                    "host" => "[Console]::Out.WriteLine($env:TEST_LABEL)",
-                    "expr" => "$env:TEST_LABEL",
-                    "native" => "cmd.exe /d /c echo ready",
-                    _ => read,
-                }
-            } else {
-                init
-            };
-            let start = Instant::now();
-            let v = s.run(&ctx, alt.into(), true, 45).unwrap();
-            eprintln!("probe {variant} {alt} {:?} {v}", start.elapsed());
-            assert_eq!(v["exit_code"], 0, "{name} {v}");
-            if command == read && variant != "location" {
+        let change = directory_script(name, Some(root.to_str().unwrap())).unwrap();
+        for command in [
+            init,
+            read,
+            &change,
+            "cmd.exe /d /c echo native-output",
+            "cmd.exe /d /c exit 7",
+        ] {
+            let v = s.run(&ctx, command.into(), true, 75).unwrap();
+            let expected = if command.ends_with("exit 7") { 7 } else { 0 };
+            assert_eq!(v["exit_code"], expected, "{name} {command} {v}");
+            if command == change {
+                assert!(
+                    v["stdout"]
+                        .as_str()
+                        .unwrap()
+                        .to_lowercase()
+                        .contains("system32"),
+                    "{name} {v}"
+                );
+            }
+            if command.ends_with("native-output") {
+                assert!(
+                    v["stdout"].as_str().unwrap().contains("native-output"),
+                    "{name} {v}"
+                );
+            }
+            if command == read {
                 assert!(
                     v["stdout"].as_str().unwrap().contains("ready"),
                     "{name} {v}"

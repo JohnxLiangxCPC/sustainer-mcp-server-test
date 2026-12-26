@@ -37,19 +37,7 @@ impl Shell {
             let sys = PathBuf::from(std::env::var_os("SystemRoot").ok_or(ProgramFailed)?)
                 .join("System32");
             path.push(sys.clone());
-            if matches!(
-                name,
-                "powershell"
-                    | "stock"
-                    | "string"
-                    | "buffer"
-                    | "direct"
-                    | "location"
-                    | "host"
-                    | "native"
-                    | "expr"
-                    | "pwsh"
-            ) {
+            if matches!(name, "powershell" | "pwsh") {
                 // env_clear also removes the PowerShell installation search paths.
                 // Limit auto-loading to modules shipped next to the approved shell.
                 let home = program.executable.parent().ok_or(ProgramFailed)?;
@@ -67,7 +55,9 @@ impl Shell {
                     }
                 }
             }
-            cmd.env("ComSpec", sys.join("cmd.exe")).env("PROMPT", "$H");
+            cmd.env("ComSpec", sys.join("cmd.exe"))
+                .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+                .env("PROMPT", "$H");
         }
         #[cfg(target_os = "linux")]
         path.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
@@ -75,8 +65,7 @@ impl Shell {
             "cmd" => &["/d", "/q", "/v:off"],
             // -Command - may defer compound statements until EOF. Own the
             // line loop and dot-source each complete frame in the same scope.
-            "powershell" | "stock" | "string" | "buffer" | "direct" | "location" | "host"
-            | "native" | "expr" | "pwsh" => &[
+            "powershell" | "pwsh" => &[
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
@@ -151,12 +140,21 @@ impl Shell {
                     "@echo {start}\r\n@echo {start} 1>&2\r\n{script}\r\n@echo {end}%errorlevel%\r\n@echo {end}0 1>&2\r\n"
                 )
             }
-            "powershell" | "stock" | "string" | "buffer" | "direct" | "location" | "host"
-            | "native" | "expr" | "pwsh" => {
+            "powershell" | "pwsh" => {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 let enc = STANDARD.encode(script);
                 format!(
-                    "$ProgressPreference='SilentlyContinue'; [Console]::Out.WriteLine('{start}'); [Console]::Error.WriteLine('{start}'); $global:LASTEXITCODE=0; try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{enc}')))) | ForEach-Object {{ [Console]::Out.WriteLine($_) }}; $mcpOk=$?; $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; [Console]::Out.WriteLine('{end}'+$mcpExit); [Console]::Error.WriteLine('{end}0')\r\n"
+                    concat!(
+                        "$ProgressPreference='SilentlyContinue'; ",
+                        "[Console]::Out.WriteLine('{0}'); [Console]::Error.WriteLine('{0}'); ",
+                        "$global:LASTEXITCODE=0; try {{ ",
+                        ". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{1}')))) 2>&1 | ",
+                        "ForEach-Object {{ if ($_ -is [Management.Automation.ErrorRecord]) {{ [Console]::Error.WriteLine($_.ToString()) }} else {{ [Console]::Out.WriteLine([string]$_) }} }}; ",
+                        "$mcpOk=$?; $mcpExit=if ($LASTEXITCODE) {{$LASTEXITCODE}} elseif ($mcpOk) {{0}} else {{1}} ",
+                        "}} catch {{ [Console]::Error.WriteLine($_.Exception.Message); $mcpExit=1 }}; ",
+                        "[Console]::Out.WriteLine('{2}'+$mcpExit); [Console]::Error.WriteLine('{2}0')\r\n"
+                    ),
+                    start, enc, end
                 )
             }
             _ => {
@@ -165,18 +163,6 @@ impl Shell {
                     "printf '{start}\\n'; printf '{start}\\n' >&2; eval '{script}' </dev/null; printf '{end}%s\\n' \"$?\"; printf '{end}0\\n' >&2\n"
                 )
             }
-        };
-        let frame = match name {
-            "string" => frame.replace("WriteLine($_)", "WriteLine([string]$_)"),
-            "buffer" => frame
-                .replace("try { . ", "try { $mcpData = . ")
-                .replace(" | ForEach-Object { [Console]::Out.WriteLine($_) }", "")
-                .replace(
-                    "$mcpOk=$?;",
-                    "$mcpOk=$?; foreach($v in $mcpData){[Console]::Out.WriteLine([string]$v)};",
-                ),
-            "direct" => frame.replace(" | ForEach-Object { [Console]::Out.WriteLine($_) }", ""),
-            _ => frame,
         };
         self.input.try_send(frame).map_err(|_| "closed")?;
         let mut pipes = [Parser::default(), Parser::default()];
