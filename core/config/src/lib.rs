@@ -27,6 +27,12 @@ table!(Config {
     #[serde(default)]
     modules: Modules,
 });
+table!(CommandProfile{
+    executable: PathBuf,
+    working_directory: PathBuf,
+    #[serde(default)] args: Vec<String>,
+    #[serde(default)] timeout_secs: u64,
+});
 table!(Device { id: String });
 table!(Logging {
     directory: PathBuf,
@@ -70,6 +76,11 @@ pub struct Modules {
 pub struct Common {
     pub enabled: bool,
     pub functions: Vec<String>,
+    pub desktop_programs: Vec<PathBuf>,
+    pub isolated_desktop: bool,
+    pub commands: BTreeMap<String, CommandProfile>,
+    pub applications: BTreeMap<String, CommandProfile>,
+    pub workspace_root: Option<PathBuf>,
     pub read_roots: Vec<PathBuf>,
     pub max_read_bytes: Option<usize>,
 }
@@ -175,6 +186,39 @@ impl Config {
             )?;
         }
         let c = &self.modules.common;
+        require(
+            c.desktop_programs.len() <= 64
+                && c.desktop_programs.iter().all(|p| {
+                    p.is_absolute()
+                        && p.file_name().is_some()
+                        && !p
+                            .components()
+                            .any(|v| matches!(v, std::path::Component::ParentDir))
+                }),
+            "modules.common.desktop_programs",
+        )?;
+        require(
+            c.commands.len() + c.applications.len() <= 64
+                && c.commands.keys().all(|k| !c.applications.contains_key(k))
+                && c.commands.iter().chain(&c.applications).all(|(name, p)| {
+                    !name.is_empty()
+                        && name.len() <= 64
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        && p.executable.is_absolute()
+                        && p.executable.file_name().is_some()
+                        && p.working_directory.is_absolute()
+                        && p.args.len() <= 64
+                        && p.args.iter().all(|s| s.len() <= 4096 && !s.contains('\0'))
+                        && if c.applications.contains_key(name) {
+                            p.timeout_secs == 0
+                        } else {
+                            (1..=120).contains(&p.timeout_secs)
+                        }
+                }),
+            "modules.common.commands",
+        )?;
         let mut names = HashSet::new();
         for name in &c.functions {
             require(
@@ -182,6 +226,12 @@ impl Config {
                 "modules.common.functions",
             )?;
         }
+        require(
+            c.workspace_root
+                .as_ref()
+                .is_none_or(|p| p.is_absolute() && p.parent().is_some()),
+            "modules.common.workspace_root",
+        )?;
         require(c.max_read_bytes != Some(0), "modules.common.max_read_bytes")?;
         if c.enabled && names.contains("filesystem.file.read") {
             require(c.max_read_bytes.is_some(), "modules.common.max_read_bytes")?;

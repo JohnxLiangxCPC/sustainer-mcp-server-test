@@ -1,4 +1,5 @@
 //! Target selection is independent of permission and never opens a display on construction.
+pub mod input;
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]
 mod native;
@@ -106,3 +107,27 @@ mod tests {
 
 #[cfg(any(windows, test))]
 mod encode;
+
+impl PlatformHandle {
+    pub fn scene(&self) -> Result<Scene, PlatformError> {
+        self.require(DesktopCapability::Visual)?;
+        self.backend()?.scene()
+    }
+    pub fn capture_rect(&self, rect: input::Rect) -> Result<Screenshot, PlatformError> {
+        self.require(DesktopCapability::Visual)?;
+        self.backend()?.capture_rect(rect)
+    }
+    pub fn focus(&self, window: &Window) -> Result<(), PlatformError> {
+        self.require(DesktopCapability::PhysicalInput)?;
+        self.backend()?.focus(window)
+    }
+    pub fn act(
+        &self,
+        window: &Window,
+        action: &input::Action,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize, PlatformError> {
+        self.require(DesktopCapability::PhysicalInput)?;
+        self.backend()?.act(window, action, cancelled)
+    }
+}

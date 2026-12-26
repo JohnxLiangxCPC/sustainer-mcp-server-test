@@ -6,16 +6,13 @@ jobs:
   input:
     runs-on: windows-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: checks/visual
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: cargo +stable test --locked --lib
+      - run: cargo +stable test --locked -p mcp-platform --lib
       - name: Exercise only the disposable Rust EDIT control
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable environment required' }
           $env:SUSTAINER_DISPOSABLE_DESKTOP = '1'
-          cargo +stable test --locked --test windows_input -- --ignored
+          cargo +stable test --locked -p mcp-platform --test windows_input -- --ignored

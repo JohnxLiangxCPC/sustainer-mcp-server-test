@@ -324,3 +324,5 @@ async fn repeated_capture_shares_one_backend_and_task_lock() {
     assert_eq!(resources, [0, 1, 1, 1, 1, 0]);
     assert!(!format!("{records:?}").contains(IMAGE));
 }
+
+mod automation;

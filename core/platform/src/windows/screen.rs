@@ -39,8 +39,16 @@ pub fn interactive() -> bool {
         if desktop.is_null() {
             return false;
         }
+        let mut name = [0u16; 64];
+        let mut used = 0;
+        let read =
+            GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(), 128, &mut used);
         CloseDesktop(desktop);
-        true
+        read != 0
+            && String::from_utf16_lossy(
+                &name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())],
+            )
+            .eq_ignore_ascii_case("Default")
     }
 }
 
@@ -77,6 +85,9 @@ impl Drop for Frame {
 }
 
 pub fn capture() -> Result<Screenshot, PlatformError> {
+    capture_rect(None)
+}
+pub fn capture_rect(region: Option<crate::input::Rect>) -> Result<Screenshot, PlatformError> {
     if !interactive() {
         return Err(SessionUnavailable);
     }
@@ -93,8 +104,14 @@ pub fn capture() -> Result<Screenshot, PlatformError> {
         if frame.dpi.is_null() {
             return Err(SessionUnavailable);
         }
-        let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        if w <= 0 || h <= 0 {
+        let r = region.unwrap_or(crate::input::Rect {
+            x: 0,
+            y: 0,
+            width: GetSystemMetrics(SM_CXSCREEN),
+            height: GetSystemMetrics(SM_CYSCREEN),
+        });
+        let (w, h) = (r.width, r.height);
+        if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > 32_000_000 {
             return Err(SessionUnavailable);
         }
         let len = (w as usize)
@@ -143,8 +160,8 @@ pub fn capture() -> Result<Screenshot, PlatformError> {
                 w,
                 h,
                 frame.screen,
-                0,
-                0,
+                r.x,
+                r.y,
                 SRCCOPY | CAPTUREBLT,
             ) == 0
             || GdiFlush() == 0

@@ -1,5 +1,7 @@
 //! Apply the local allowlist before probing capabilities or opening requested files.
+mod workspace;
 use mcp_config::{Backend, Config};
+use mcp_registry::Program;
 use mcp_registry::{FileId, Input, Request, Tool, ToolError, ToolRegistry, ValidatedArgs};
 use std::{
     collections::BTreeMap,
@@ -29,6 +31,7 @@ fn directory(path: &Path) -> Result<(File, FileId)> {
     os::directory(path)
 }
 
+#[derive(Debug)]
 struct Root {
     path: PathBuf,
     id: FileId,
@@ -52,7 +55,43 @@ pub fn disjoint(path: &Path, logs: &Path) -> Result<()> {
     Ok(())
 }
 
+fn verify_program(exe: &Path, cwd: &Path, logs: &Path) -> Result<()> {
+    let parent = exe.parent().ok_or(PathDenied)?;
+    disjoint(parent, logs)?;
+    disjoint(cwd, logs)?;
+    let meta = std::fs::symlink_metadata(exe).map_err(|_| PathDenied)?;
+    if !meta.is_file() {
+        return Err(PathDenied);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for p in exe.ancestors().chain(cwd.ancestors()) {
+            let m = p.symlink_metadata().map_err(|_| PathDenied)?;
+            if m.uid() != 0 || m.mode() & 0o022 != 0 {
+                return Err(PathDenied);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0
+            || !exe
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        {
+            return Err(PathDenied);
+        }
+    }
+    Ok(())
+}
+
 pub struct Policy {
+    workspace: Option<Arc<Root>>,
+    commands: BTreeMap<String, Arc<Program>>,
+    applications: BTreeMap<String, Arc<Program>>,
+    programs: Arc<[PathBuf]>,
     allowed: BTreeMap<String, Arc<dyn Tool>>,
     roots: Vec<Root>,
     limit: usize,
@@ -63,6 +102,10 @@ impl Policy {
     pub fn build(cfg: &Config, registry: &ToolRegistry) -> Result<Self> {
         let c = &cfg.modules.common;
         let mut policy = Self {
+            workspace: None,
+            commands: Default::default(),
+            applications: Default::default(),
+            programs: c.desktop_programs.clone().into(),
             allowed: BTreeMap::new(),
             roots: Vec::new(),
             limit: 0,
@@ -78,8 +121,62 @@ impl Policy {
                 .get(&key)
                 .filter(|t| t.spec().id == id)
                 .ok_or(ToolError::UnknownTool)?;
-            if tool.spec().input == Input::Screen && cfg.platform.desktop.backend == Backend::None {
+            if let Input::Operation(op) = tool.spec().input
+                && op.process()
+            {
+                let (profiles, allowed) = if op == mcp_registry::Operation::Run {
+                    (&c.commands, &mut policy.commands)
+                } else {
+                    if !c.isolated_desktop {
+                        return Err(PathDenied);
+                    }
+                    (&c.applications, &mut policy.applications)
+                };
+                if profiles.is_empty() {
+                    return Err(PathDenied);
+                }
+                for (key, p) in profiles {
+                    verify_program(&p.executable, &p.working_directory, &policy.logs)?;
+                    allowed.insert(
+                        key.clone(),
+                        Arc::new(Program {
+                            executable: p.executable.clone(),
+                            cwd: p.working_directory.clone(),
+                            args: p.args.clone(),
+                            timeout: std::time::Duration::from_secs(p.timeout_secs),
+                        }),
+                    );
+                }
+            }
+            if let Input::Operation(op) = tool.spec().input
+                && !op.process()
+                && !op.workspace()
+                && op.mutates()
+                && (!c.isolated_desktop || policy.programs.is_empty())
+            {
+                return Err(PathDenied);
+            }
+            if (tool.spec().input == Input::Screen
+                || matches!(tool.spec().input,Input::Operation(op) if !op.process() && !op.workspace()))
+                && cfg.platform.desktop.backend == Backend::None
+            {
                 continue;
+            }
+            if matches!(tool.spec().input,Input::Operation(op) if op.workspace())
+                && policy.workspace.is_none()
+            {
+                let path = c.workspace_root.as_ref().ok_or(PathDenied)?;
+                disjoint(path, &policy.logs)?;
+                for program in c.commands.values().chain(c.applications.values()) {
+                    disjoint(path, &program.working_directory)?;
+                    disjoint(path, program.executable.parent().ok_or(PathDenied)?)?;
+                }
+                let (handle, id) = directory(path)?;
+                policy.workspace = Some(Arc::new(Root {
+                    path: path.clone(),
+                    handle,
+                    id,
+                }));
             }
             if tool.spec().input == Input::File && policy.roots.is_empty() {
                 policy.limit = c.max_read_bytes.filter(|n| *n > 0).ok_or(PathDenied)?;
@@ -117,8 +214,47 @@ impl Policy {
     }
 
     pub fn authorize(&self, req: Request) -> Result<ValidatedArgs> {
-        let Request::File { path, root_index } = req else {
-            return Ok(ValidatedArgs::Screen);
+        let (path, root_index) = match req {
+            Request::Screen => return Ok(ValidatedArgs::Screen),
+            Request::Operation(op, args) if op.workspace() => {
+                let root = self.workspace.as_ref().ok_or(PathDenied)?;
+                root.verify()?;
+                for key in ["name", "destination"] {
+                    if let Some(name) = args[key].as_str() {
+                        workspace::validate(name)?;
+                    }
+                }
+                return Ok(ValidatedArgs::Workspace {
+                    op,
+                    args,
+                    root: root.clone(),
+                });
+            }
+            Request::Operation(op, args) if op.process() => {
+                let name = args["profile"]
+                    .as_str()
+                    .ok_or(ToolError::InvalidArguments)?;
+                let profiles = if op == mcp_registry::Operation::Run {
+                    &self.commands
+                } else {
+                    &self.applications
+                };
+                let profile = profiles.get(name).ok_or(PathDenied)?.clone();
+                verify_program(&profile.executable, &profile.cwd, &self.logs)?;
+                return Ok(ValidatedArgs::Program {
+                    op,
+                    name: name.to_owned(),
+                    profile,
+                });
+            }
+            Request::Operation(op, args) => {
+                return Ok(ValidatedArgs::Desktop {
+                    op,
+                    args,
+                    programs: self.programs.clone(),
+                });
+            }
+            Request::File { path, root_index } => (path, root_index),
         };
         let index = match root_index {
             Some(i) => i,
@@ -163,6 +299,10 @@ mod tests {
         std::fs::create_dir(&logs).unwrap();
         let (handle, id) = directory(&path).unwrap();
         Policy {
+            workspace: None,
+            commands: Default::default(),
+            applications: Default::default(),
+            programs: Default::default(),
             allowed: Default::default(),
             roots: vec![Root { path, id, handle }],
             limit: 6,

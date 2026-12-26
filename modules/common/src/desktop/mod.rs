@@ -1,3 +1,4 @@
+pub(super) mod visual;
 use mcp_platform::{DesktopCapability, PlatformError, PlatformHandle};
 use mcp_registry::{Input, TaskContext, Tool, ToolError, ToolOutput, ToolSpec, ValidatedArgs};
 use serde_json::json;
@@ -10,6 +11,10 @@ pub struct Capture {
 
 fn error(e: PlatformError) -> ToolError {
     match e {
+        PlatformError::InvalidInput => ToolError::InvalidArguments,
+        PlatformError::Cancelled => ToolError::Cancelled,
+        PlatformError::UnknownOutcome => ToolError::UnknownOutcome,
+        PlatformError::TargetChanged => ToolError::TargetChanged,
         PlatformError::SessionUnavailable => ToolError::SessionUnavailable,
         PlatformError::PlatformUnsupported => ToolError::PlatformUnsupported,
     }

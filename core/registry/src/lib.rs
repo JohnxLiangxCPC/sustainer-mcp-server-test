@@ -1,4 +1,6 @@
-//! The fixed Phase 1 input shapes drive both discovery and invocation.
+//! The same strict input contracts drive discovery and invocation.
+mod operation;
+pub use operation::Operation;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -15,6 +17,7 @@ use uuid::Uuid;
 pub enum Input {
     File,
     Screen,
+    Operation(Operation),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +46,9 @@ impl ToolSpec {
             schema["properties"]["root_index"] = json!({"type":"integer","minimum":0});
             schema["required"] = json!(["task_id", "path"]);
         }
+        if let Input::Operation(op) = self.input {
+            op.extend(&mut schema)
+        }
         schema
     }
 
@@ -53,6 +59,7 @@ impl ToolSpec {
             .and_then(|s| s.parse().ok())
             .ok_or(ToolError::InvalidArguments)?;
         let request = match self.input {
+            Input::Operation(op) if op.accepts(args) => Request::Operation(op, args.clone()),
             Input::Screen if obj.len() == 1 => Request::Screen,
             Input::File
                 if obj
@@ -84,6 +91,7 @@ impl ToolSpec {
 
 #[derive(Debug)]
 pub enum Request {
+    Operation(Operation, Value),
     File {
         path: String,
         root_index: Option<usize>,
@@ -91,9 +99,39 @@ pub enum Request {
     Screen,
 }
 
-/// Only an authorized, already opened file reaches an application handler.
+/// Restricted operations anchored to the configured directory handle.
+pub trait Workspace: Send + Sync + std::fmt::Debug {
+    fn list(&self, query: &str, ctx: &TaskContext)
+    -> Result<(Vec<(String, u64)>, bool), ToolError>;
+    fn open(&self, name: &str) -> Result<File, ToolError>;
+    fn create(&self, name: &str) -> Result<File, ToolError>;
+    fn edit(&self, name: &str) -> Result<File, ToolError>;
+    fn move_file(&self, name: &str, destination: &str) -> Result<(), ToolError>;
+}
+#[derive(Debug)]
+pub struct Program {
+    pub executable: std::path::PathBuf,
+    pub cwd: std::path::PathBuf,
+    pub args: Vec<String>,
+    pub timeout: Duration,
+}
 #[derive(Debug)]
 pub enum ValidatedArgs {
+    Workspace {
+        op: Operation,
+        args: Value,
+        root: Arc<dyn Workspace>,
+    },
+    Program {
+        op: Operation,
+        name: String,
+        profile: Arc<Program>,
+    },
+    Desktop {
+        op: Operation,
+        args: Value,
+        programs: Arc<[std::path::PathBuf]>,
+    },
     File {
         file: File,
         identity: FileId,
@@ -108,6 +146,8 @@ pub struct FileId(pub u64, pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Resource {
     Desktop,
+    Process,
+    Workspace,
     File(FileId),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +170,21 @@ pub struct ResourceClaim {
 impl ValidatedArgs {
     pub fn claim(&self) -> ResourceClaim {
         match self {
-            Self::Screen => ResourceClaim {
+            Self::Workspace { op, .. } => ResourceClaim {
+                key: Resource::Workspace,
+                mode: if op.mutates() {
+                    Mode::Exclusive
+                } else {
+                    Mode::SharedRead
+                },
+                hold: Hold::Call,
+            },
+            Self::Program { .. } => ResourceClaim {
+                key: Resource::Process,
+                mode: Mode::Exclusive,
+                hold: Hold::Call,
+            },
+            Self::Screen | Self::Desktop { .. } => ResourceClaim {
                 key: Resource::Desktop,
                 mode: Mode::Exclusive,
                 hold: Hold::Task,
@@ -167,6 +221,7 @@ impl TaskContext {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToolOutput {
     Text(String),
+    Data(Value),
     Image {
         png: Vec<u8>,
         width: u32,
@@ -182,7 +237,9 @@ pub enum ToolError {
     Protected,
     ReadLimitExceeded,
     InvalidUtf8,
+    ProgramFailed,
     SessionUnavailable,
+    TargetChanged,
     PlatformUnsupported,
     QueueFull,
     ResourceBusy,
@@ -202,7 +259,9 @@ impl ToolError {
             Self::PathDenied | Self::Protected => "PATH_DENIED",
             Self::ReadLimitExceeded => "READ_LIMIT_EXCEEDED",
             Self::InvalidUtf8 => "INVALID_UTF8",
+            Self::ProgramFailed => "PROGRAM_FAILED",
             Self::SessionUnavailable => "SESSION_UNAVAILABLE",
+            Self::TargetChanged => "TARGET_CHANGED",
             Self::PlatformUnsupported => "PLATFORM_UNSUPPORTED",
             Self::QueueFull => "QUEUE_FULL",
             Self::ResourceBusy => "RESOURCE_BUSY",
@@ -247,7 +306,10 @@ impl ToolRegistry {
         let name = spec.name();
         if !valid_id(spec.id)
             || spec.timeout.is_zero()
-            || !spec.read_only
+            || match spec.input {
+                Input::Operation(op) => spec.id != op.id() || spec.read_only == op.mutates(),
+                _ => !spec.read_only,
+            }
             || spec.description.is_empty()
             || spec.output_schema["type"] != "object"
         {

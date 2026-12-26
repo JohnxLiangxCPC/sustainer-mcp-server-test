@@ -7,14 +7,21 @@ use std::{
 use windows_sys::Win32::Storage::FileSystem::*;
 
 fn open(path: &Path, dir: bool) -> Result<(File, FileId)> {
+    access(path, dir, FILE_GENERIC_READ)
+}
+fn access(path: &Path, dir: bool, rights: u32) -> Result<(File, FileId)> {
     let mut options = OpenOptions::new();
     if dir {
         options.access_mode(FILE_READ_ATTRIBUTES);
     } else {
-        options.read(true);
+        options.access_mode(rights);
     }
     let f = options
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(if rights == FILE_GENERIC_READ {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ
+        })
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .map_err(|_| PathDenied)?;
@@ -91,4 +98,61 @@ pub fn file(root: &Root, path: &Path) -> Result<(File, FileId)> {
         handles.push(open(&full, true)?);
     }
     open(&root.path.join(path), false)
+}
+
+fn pin(root: &Root) -> Result<Vec<(File, FileId)>> {
+    let pins = chain(&root.path)?;
+    if pins.last().map(|t| t.1) != Some(root.id) {
+        return Err(Protected);
+    }
+    Ok(pins)
+}
+pub(super) fn create(root: &Root, name: &str) -> Result<File> {
+    let _pins = pin(root)?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.path.join(name))
+        .map_err(|_| PathDenied)
+}
+pub(super) fn edit(root: &Root, name: &str) -> Result<File> {
+    let _pins = pin(root)?;
+    Ok(access(
+        &root.path.join(name),
+        false,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+    )?
+    .0)
+}
+pub(super) fn move_file(root: &Root, name: &str, dest: &str) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let _pins = pin(root)?;
+    let (file, _) = access(&root.path.join(name), false, FILE_GENERIC_READ | DELETE)?;
+    let path: Vec<u16> = root.path.join(dest).as_os_str().encode_wide().collect();
+    let bytes = path.len() * 2;
+    let len = size_of::<FILE_RENAME_INFO>() + bytes;
+    let mut data = vec![0u64; len.div_ceil(8)];
+    // SAFETY: aligned allocation covers the flexible name field. Zeroed flags
+    // forbid replacement. Rename is tied to the validated source handle.
+    unsafe {
+        let info = data.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            path.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            path.len(),
+        );
+        if SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            len as u32,
+        ) == 0
+        {
+            return Err(PathDenied);
+        }
+    }
+    Ok(())
 }

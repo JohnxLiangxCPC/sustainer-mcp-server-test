@@ -29,6 +29,7 @@ fn management(name: &'static str) -> Tool {
 fn response(reply: Reply) -> Result<CallToolResponse, ErrorData> {
     let mut result = match reply.result {
         Ok(Output::Task(t)) => CallToolResult::structured(json!(t)),
+        Ok(Output::Application(ToolOutput::Data(data))) => CallToolResult::structured(data),
         Ok(Output::Application(ToolOutput::Text(text))) => {
             let mut out = CallToolResult::success(vec![ContentBlock::text(text.clone())]);
             out.structured_content = Some(json!({"text":text,"bytes":text.len()}));
@@ -57,6 +58,8 @@ fn response(reply: Reply) -> Result<CallToolResponse, ErrorData> {
         }
         Err(e) => {
             let message = match e {
+                ToolError::ProgramFailed => "The approved program could not run.",
+                ToolError::TargetChanged => "Observe the desktop again before choosing a target.",
                 ToolError::PathDenied | ToolError::Protected => "Access to this file is denied.",
                 ToolError::ReadLimitExceeded => "The file exceeds the configured read limit.",
                 ToolError::InvalidUtf8 => "The file is not valid UTF-8.",
@@ -115,7 +118,7 @@ impl ServerHandler for Service {
             .with_annotations(
                 ToolAnnotations::default()
                     .read_only(spec.read_only)
-                    .destructive(false),
+                    .destructive(!spec.read_only),
             );
             tool.output_schema = spec.output_schema.as_object().cloned().map(Arc::new);
             tools.push(tool);
