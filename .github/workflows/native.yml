@@ -12,7 +12,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
@@ -28,3 +28,14 @@ jobs:
       - name: Check the primary display on an interactive hosted runner
         if: runner.os == 'Windows'
         run: ./checks/windows-display.ps1
+  windows-deployment:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable build --locked -p sustainer-mcp-server
+      - name: Exercise isolated Windows service account and append-only ACLs
+        run: ./checks/windows-deployment.ps1
