@@ -1,5 +1,5 @@
 use super::*;
-use mcp_registry::{TaskContext, Workspace};
+use mcp_registry::{TaskContext, Workspace, WorkspaceEntry};
 
 pub(super) fn validate(name: &str) -> Result<()> {
     let stem = name
@@ -85,6 +85,43 @@ impl Workspace for Root {
         validate(name)?;
         self.verify()?;
         Ok(os::file(self, Path::new(name))?.0)
+    }
+
+    fn entries(
+        &self,
+        ctx: &TaskContext,
+        remaining: &mut usize,
+    ) -> Result<(Vec<(String, WorkspaceEntry)>, bool)> {
+        self.verify()?;
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for item in std::fs::read_dir(self.anchored()).map_err(|_| PathDenied)? {
+            if ctx.cancelled() {
+                return Err(ToolError::Cancelled);
+            }
+            if *remaining == 0 {
+                truncated = true;
+                break;
+            }
+            *remaining -= 1;
+            let item = item.map_err(|_| PathDenied)?;
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            let ty = item.file_type().map_err(|_| PathDenied)?;
+            let entry = if ty.is_dir() && self.child(&name, false).is_ok() {
+                WorkspaceEntry::Directory
+            } else if ty.is_file() {
+                let Ok(file) = self.open(&name) else { continue };
+                WorkspaceEntry::File(file.metadata().map_err(|_| PathDenied)?.len())
+            } else {
+                continue;
+            };
+            entries.push((name, entry));
+        }
+        self.verify()?;
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok((entries, truncated))
     }
 
     fn list(&self, query: &str, ctx: &TaskContext) -> Result<(Vec<(String, u64)>, bool)> {

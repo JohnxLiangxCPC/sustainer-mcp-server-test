@@ -484,7 +484,7 @@ args = ["--example"]
     fn edit_reopen_preserves_comments_and_unrelated_profiles() {
         let (_d, p) = fixture();
         let mut e = Editor::load(&p).unwrap();
-        assert_eq!(tools().count(), 48);
+        assert_eq!(tools().count(), 52);
         e.draft.device = "office-2".into();
         e.draft.backend = "none".into();
         e.draft.limits[0] = "3".into();

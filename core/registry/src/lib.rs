@@ -99,10 +99,22 @@ pub enum Request {
     Screen,
 }
 
+#[derive(Debug)]
+pub enum WorkspaceEntry {
+    Directory,
+    File(u64),
+}
+
 /// Restricted operations anchored to the configured directory handle.
 pub trait Workspace: Send + Sync + std::fmt::Debug {
     fn path(&self) -> &std::path::Path;
     fn child(&self, name: &str, create: bool) -> Result<Arc<dyn Workspace>, ToolError>;
+    /// Each raw directory entry consumes one unit of the shared traversal budget.
+    fn entries(
+        &self,
+        ctx: &TaskContext,
+        remaining: &mut usize,
+    ) -> Result<(Vec<(String, WorkspaceEntry)>, bool), ToolError>;
     fn list(&self, query: &str, ctx: &TaskContext)
     -> Result<(Vec<(String, u64)>, bool), ToolError>;
     fn open(&self, name: &str) -> Result<File, ToolError>;
@@ -358,6 +370,7 @@ pub enum ToolError {
     ProgramFailed,
     SessionUnavailable,
     TargetChanged,
+    EditConflict,
     PlatformUnsupported,
     QueueFull,
     ResourceBusy,
@@ -380,6 +393,7 @@ impl ToolError {
             Self::ProgramFailed => "PROGRAM_FAILED",
             Self::SessionUnavailable => "SESSION_UNAVAILABLE",
             Self::TargetChanged => "TARGET_CHANGED",
+            Self::EditConflict => "EDIT_CONFLICT",
             Self::PlatformUnsupported => "PLATFORM_UNSUPPORTED",
             Self::QueueFull => "QUEUE_FULL",
             Self::ResourceBusy => "RESOURCE_BUSY",

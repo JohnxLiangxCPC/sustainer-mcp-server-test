@@ -243,6 +243,10 @@ impl Tool for Visual {
             | Op::Rename
             | Op::List
             | Op::Search
+            | Op::Tree
+            | Op::ReadLines
+            | Op::TextSearch
+            | Op::Replace
             | Op::Info
             | Op::Launch
             | Op::Status

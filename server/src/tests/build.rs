@@ -418,3 +418,253 @@ async fn sessions_require_opt_in_and_stop_on_cancel_timeout_and_finish() {
         .await;
     assert_eq!(reuse["result"]["structuredContent"]["code"], "PATH_DENIED");
 }
+
+#[tokio::test]
+async fn project_tree_filters_unsafe_entries_and_bounds_subtrees() {
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("tree");
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/main.rs"), "hello").unwrap();
+    std::fs::write(project.join("manifest"), "abc").unwrap();
+    std::fs::write(project.join(".hidden"), "secret").unwrap();
+    std::fs::write(project.join("alias"), "no").unwrap();
+    std::fs::hard_link(project.join("alias"), project.join("duplicate")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&cfg.logging.directory, project.join("linked")).unwrap();
+    cfg.modules.common.workspace_root = Some(root);
+    cfg.modules.common.functions = vec!["filesystem.directory.tree".into()];
+    let (mut c, id) = start(&cfg, &r).await;
+    let result = call(&mut c, &id, Operation::Tree, json!({"path":"project"})).await;
+    assert_eq!(
+        result,
+        json!({"entries":[{"path":"project/manifest","type":"file","bytes":3},{"path":"project/src","type":"directory"},{"path":"project/src/main.rs","type":"file","bytes":5}],"truncated":false})
+    );
+    let root = call(&mut c, &id, Operation::Tree, json!({"depth":1})).await;
+    assert_eq!(root["entries"].as_array().unwrap().len(), 1);
+    let short = call(&mut c, &id, Operation::Tree, json!({"limit":2})).await;
+    assert_eq!(short["truncated"], true);
+    for path in [
+        "../logs",
+        "project//src",
+        "project/linked",
+        "project/manifest",
+    ] {
+        let res = c
+            .call(
+                "common__filesystem__directory__tree",
+                json!({"task_id":id,"path":path}),
+            )
+            .await;
+        assert_eq!(res["result"]["structuredContent"]["code"], "PATH_DENIED");
+    }
+}
+
+#[tokio::test]
+async fn project_line_pages_pin_revision_and_preserve_endings() {
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("input");
+    std::fs::create_dir(root.join("src")).unwrap();
+    let file = root.join("src/code");
+    std::fs::write(&file, "第一行\r\n\nlast").unwrap();
+    cfg.modules.common.workspace_root = Some(root);
+    cfg.modules.common.functions = vec!["filesystem.file.read_lines".into()];
+    let (mut c, id) = start(&cfg, &r).await;
+    let first = call(
+        &mut c,
+        &id,
+        Operation::ReadLines,
+        json!({"path":"src/code","limit":2}),
+    )
+    .await;
+    assert_eq!(first["text"], "第一行\r\n\n");
+    assert_eq!(first["next_line"], 3);
+    let args = json!({"task_id":id,"path":"src/code","start_line":first["next_line"],"expected_sha256":first["sha256"]});
+    let last = call(&mut c, &id, Operation::ReadLines, args.clone()).await;
+    assert_eq!(last["text"], "last");
+    assert!(last["next_line"].is_null());
+    let tool = "common__filesystem__file__read_lines";
+    std::fs::write(&file, "changed").unwrap();
+    assert_eq!(
+        c.call(tool, args).await["result"]["structuredContent"]["code"],
+        "TARGET_CHANGED"
+    );
+    let args = json!({"task_id":id,"path":"src/code"});
+    for (data, code) in [
+        (vec![0xff], "INVALID_UTF8"),
+        (vec![0], "INVALID_UTF8"),
+        (vec![b'a'; 65537], "READ_LIMIT_EXCEEDED"),
+        (vec![b'\n'; 1048577], "READ_LIMIT_EXCEEDED"),
+    ] {
+        std::fs::write(&file, data).unwrap();
+        assert_eq!(
+            c.call(tool, args.clone()).await["result"]["structuredContent"]["code"],
+            code
+        );
+    }
+    std::fs::write(&file, "").unwrap();
+    let empty = call(&mut c, &id, Operation::ReadLines, args).await;
+    assert_eq!(empty["line_count"], 0);
+    assert_eq!(
+        empty["sha256"],
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[tokio::test]
+async fn project_text_search_is_literal_bounded_and_redacted() {
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("input");
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/private.rs"),
+        format!("skip\n一😀.secret*\r\n{}.secret*", "行".repeat(400)),
+    )
+    .unwrap();
+    std::fs::write(root.join("notes"), "xsecretX\n.secret*").unwrap();
+    cfg.modules.common.workspace_root = Some(root);
+    cfg.modules.common.functions = vec!["filesystem.text.search".into()];
+    let log = Arc::new(TestLog::default());
+    let mut c = Client::connect(Router::new(&cfg, &r, log.clone()).unwrap(), log.clone()).await;
+    let id =
+        c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();
+    let mut args = json!({"paths":["src/private.rs","notes"],"query":".secret*"});
+    let result = call(&mut c, &id, Operation::TextSearch, args.clone()).await;
+    let hits = &result["files"][0]["matches"];
+    assert_eq!(hits[0]["line"], 2);
+    assert_eq!(hits[0]["column"], 3);
+    assert_eq!(hits[1]["column"], 401);
+    assert!(hits[1]["snippet"].as_str().unwrap().ends_with(".secret*"));
+    assert_eq!(result["files"][1]["matches"][0]["line"], 2);
+    assert_eq!(result["truncated"], false);
+    args["limit"] = json!(1);
+    let short = call(&mut c, &id, Operation::TextSearch, args.clone()).await;
+    assert_eq!(short["truncated"], true);
+    assert_eq!(short["files"].as_array().unwrap().len(), 1);
+    args["task_id"] = id;
+    for paths in [
+        json!([]),
+        json!(["notes", "notes"]),
+        json!(["notes", "../logs"]),
+        json!(["notes", "binary"]),
+    ] {
+        args["paths"] = paths;
+        let resp = c
+            .call("common__filesystem__text__search", args.clone())
+            .await;
+        assert!(
+            resp["result"]["isError"] == true || resp["error"].is_object(),
+            "{resp}"
+        );
+        assert!(!resp.to_string().contains("一😀"));
+    }
+    let records = format!("{:?}", log.0.lock().unwrap());
+    assert!(!records.contains("secret") && !records.contains("private.rs"));
+}
+
+#[tokio::test]
+async fn project_uploaded_source_is_previewed_and_updated_only_once() {
+    use Operation::*;
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("input");
+    transfer_config(&mut cfg, &root);
+    for op in [Tree, ReadLines, TextSearch, Replace] {
+        cfg.modules.common.functions.push(op.id()[7..].into());
+    }
+    let (mut c, id) = start(&cfg, &r).await;
+    let path = "src/review.rs";
+    let file = root.join(path);
+    let original = "aaa\r\nlet msg = \"更新前\";\r\n";
+    let upload = put(&mut c, &id, path, original.as_bytes()).await;
+    let tree = call(&mut c, &id, Tree, json!({"path":"src"})).await;
+    assert_eq!(tree["entries"][0]["path"], path);
+    let hits = call(
+        &mut c,
+        &id,
+        TextSearch,
+        json!({"paths":[path],"query":"更新前"}),
+    )
+    .await;
+    let rev = &hits["files"][0]["sha256"];
+    assert_eq!(*rev, upload["sha256"]);
+    let args = json!({"path":path,"expected_sha256":rev,"old_text":"更新前","new_text":"ok"});
+    let preview = call(&mut c, &id, Replace, args.clone()).await;
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["line"], 2);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    let tool = "common__filesystem__file__replace";
+    for old in ["aa", "absent", "", "ok"] {
+        let bad=c.call(tool,json!({"task_id":id,"path":path,"expected_sha256":rev,"old_text":old,"new_text":"ok","dry_run":false})).await;
+        if old.is_empty() || old == "ok" {
+            assert_eq!(bad["error"]["code"], -32602);
+        } else {
+            assert_eq!(bad["result"]["structuredContent"]["code"], "EDIT_CONFLICT");
+            assert_eq!(bad["result"]["structuredContent"]["retryable"], false);
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    let mut commit = args;
+    commit["dry_run"] = json!(false);
+    let applied = call(&mut c, &id, Replace, commit.clone()).await;
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["sha256"], preview["sha256"]);
+    let read = call(
+        &mut c,
+        &id,
+        ReadLines,
+        json!({"path":path,"expected_sha256":applied["sha256"]}),
+    )
+    .await;
+    assert_eq!(read["text"], "aaa\r\nlet msg = \"ok\";\r\n");
+    commit["task_id"] = id;
+    let retry = c.call(tool, commit.clone()).await;
+    assert_eq!(
+        retry["result"]["structuredContent"]["code"],
+        "TARGET_CHANGED"
+    );
+    std::fs::hard_link(&file, root.join("also")).unwrap();
+    let denied = c.call(tool, commit).await;
+    assert_eq!(denied["result"]["structuredContent"]["code"], "PATH_DENIED");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), read["text"]);
+}
+
+#[tokio::test]
+async fn project_tools_require_individual_grants_and_share_workspace_claims() {
+    use Operation::*;
+    use mcp_registry::{Mode, Request};
+    let (tmp, mut cfg, r) = fixture();
+    cfg.modules.common.functions = vec!["filesystem.file.read_lines".into()];
+    assert!(mcp_permission::Policy::build(&cfg, &r).is_err());
+    cfg.modules.common.workspace_root = Some(tmp.path().join("input"));
+    let (mut c, id) = start(&cfg, &r).await;
+    let list = c.rpc("tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "common__filesystem__file__read_lines")
+    );
+    for op in [Tree, TextSearch, Replace] {
+        let name = op.id().replace('.', "__");
+        assert!(!tools.iter().any(|t| t["name"] == name));
+        assert_eq!(
+            c.call(&name, json!({"task_id":id})).await["error"]["code"],
+            -32601
+        );
+        cfg.modules.common.functions.push(op.id()[7..].into());
+    }
+    let policy = mcp_permission::Policy::build(&cfg, &r).unwrap();
+    let claim = |op| {
+        policy
+            .authorize(Request::Operation(op, json!({})))
+            .unwrap()
+            .claim()
+    };
+    let writer = claim(Replace);
+    assert_eq!(writer.mode, Mode::Exclusive);
+    for op in [Tree, TextSearch, ReadLines] {
+        let read = claim(op);
+        assert_eq!(read.mode, Mode::SharedRead);
+        assert!(read.conflicts(writer));
+    }
+}

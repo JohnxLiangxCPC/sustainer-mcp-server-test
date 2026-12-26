@@ -5,6 +5,8 @@ enum Field {
     Int(i64, i64),
     Id,
     Body,
+    Paths,
+    Sha256,
     Text(usize),
     Keys,
     Bool,
@@ -59,7 +61,11 @@ impl Field {
             Self::Number => json!({"type":"number"}),
             Self::Button => json!({"type":"string","enum":["left","middle","right"]}),
             Self::Bool => json!({"type":"boolean"}),
+            Self::Sha256 => json!({"type":"string","pattern":"^[A-Fa-f0-9]{64}$"}),
             Self::Body => json!({"type":"string","maxLength":65536}),
+            Self::Paths => {
+                json!({"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":Self::Text(1024).schema()})
+            }
             Self::Id => json!({"type":"string","format":"uuid"}),
         }
     }
@@ -84,9 +90,19 @@ impl Field {
             Self::Number => v.as_f64().is_some_and(f64::is_finite),
             Self::Button => matches!(v.as_str(), Some("left" | "middle" | "right")),
             Self::Bool => v.is_boolean(),
+            Self::Sha256 => v
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             Self::Body => v
                 .as_str()
                 .is_some_and(|s| s.len() <= 65536 && !s.contains('\0')),
+            Self::Paths => v.as_array().is_some_and(|paths| {
+                (1..=16).contains(&paths.len())
+                    && paths
+                        .iter()
+                        .enumerate()
+                        .all(|(i, p)| Self::Text(1024).accepts(p) && !paths[..i].contains(p))
+            }),
             Self::Id => v.as_str().is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()),
         }
     }
@@ -139,6 +155,10 @@ operations! {
     Rename,"filesystem.file.move","Rename a workspace file without replacing an existing destination.",true,&[("name",Field::Text(255),true),("destination",Field::Text(255),true)];
     List,"filesystem.directory.list","List up to 256 regular files in the configured workspace.",false,&[];
     Search,"filesystem.directory.search","Find regular workspace files by case-insensitive name substring.",false,&[("query",Field::Text(255),true)];
+    Tree,"filesystem.directory.tree","Inspect a bounded workspace tree. Omit path for the root. Depth defaults to 3, limit to 128. Narrow the subtree when truncated.",false,&[("path",Field::Text(1024),false),("depth",Field::Int(1,8),false),("limit",Field::Int(1,256),false)];
+    ReadLines,"filesystem.file.read_lines","Read complete UTF-8 lines from a nested workspace file (1 MiB max). Start at line 1, default 100 lines, up to 64 KiB. Pass sha256 back as expected_sha256 to continue.",false,&[("path",Field::Text(1024),true),("start_line",Field::Int(1,1048577),false),("limit",Field::Int(1,500),false),("expected_sha256",Field::Sha256,false)];
+    TextSearch,"filesystem.text.search","Find literal, case-sensitive text in 1–16 workspace UTF-8 files (1 MiB each). Returns the first hit per matching line, 1-based character columns and SHA-256 revisions.",false,&[("paths",Field::Paths,true),("query",Field::Text(256),true),("limit",Field::Int(1,100),false)];
+    Replace,"filesystem.file.replace","Replace exactly one literal UTF-8 fragment in a workspace file. Pass its SHA-256 from read_lines or text.search. Preview by default. Set dry_run=false to commit. Reject missing or ambiguous matches.",true,&[("path",Field::Text(1024),true),("expected_sha256",Field::Sha256,true),("old_text",Field::Body,true),("new_text",Field::Body,true),("dry_run",Field::Bool,false)];
     Info,"filesystem.file.info","Get the byte length of a single regular workspace file.",false,&[("name",Field::Text(255),true)];
     Launch,"system.application.launch","Launch an approved application once. The application survives task completion.",true,&[("profile",Field::Text(64),true)];
     Status,"system.application.status","Query a configured application launched by this server.",false,&[("profile",Field::Text(64),true)];
@@ -230,6 +250,10 @@ impl Operation {
                     | Self::Rename
                     | Self::List
                     | Self::Search
+                    | Self::Tree
+                    | Self::ReadLines
+                    | Self::TextSearch
+                    | Self::Replace
                     | Self::Info
             )
     }
@@ -239,6 +263,12 @@ impl Operation {
     pub(super) fn extend(self, schema: &mut Value) {
         for &(key, kind, required) in self.fields() {
             schema["properties"][key] = kind.schema();
+            if self == Self::Replace && key == "dry_run" {
+                schema["properties"][key]["default"] = json!(true);
+            }
+            if self == Self::Replace && key == "old_text" {
+                schema["properties"][key]["minLength"] = json!(1);
+            }
             if required {
                 schema["required"].as_array_mut().unwrap().push(json!(key));
             }

@@ -65,10 +65,15 @@ fn response(reply: Reply) -> Result<CallToolResponse, ErrorData> {
         Err(e) => {
             let message = match e {
                 ToolError::ProgramFailed => "The approved program could not run.",
-                ToolError::TargetChanged => "Observe the desktop again before choosing a target.",
+                ToolError::TargetChanged => {
+                    "The target changed. Read the file or observe the desktop again."
+                }
+                ToolError::EditConflict => {
+                    "The original text must match exactly once. Read the current lines and include more context."
+                }
                 ToolError::PathDenied | ToolError::Protected => "Access to this file is denied.",
                 ToolError::ReadLimitExceeded => "The file exceeds the configured read limit.",
-                ToolError::InvalidUtf8 => "The file is not valid UTF-8.",
+                ToolError::InvalidUtf8 => "Expected UTF-8 text without binary data.",
                 ToolError::QueueFull => "The workstation queue is full.",
                 ToolError::TaskNotReady => "The task is not ready. Check task_status.",
                 ToolError::TaskBusy => "The task is running. Check task_status.",

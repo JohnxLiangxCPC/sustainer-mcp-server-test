@@ -1,4 +1,5 @@
 //! A single bounded in-memory upload per task. No externally supplied local paths.
+use crate::workspace::paths::{parent, parts};
 use ToolError::{InvalidArguments, PathDenied, ReadLimitExceeded, UnknownOutcome};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mcp_registry::{
@@ -34,29 +35,6 @@ struct Upload {
     expected: Option<String>,
     size: usize,
     bytes: Vec<u8>,
-}
-fn parts(path: &str) -> Result<Vec<&str>, ToolError> {
-    let parts: Vec<_> = path.split('/').collect();
-    if parts.len() > 32
-        || parts
-            .iter()
-            .any(|s| s.is_empty() || s.starts_with('.') || s.contains(['\\', ':']) || s.len() > 255)
-    {
-        return Err(PathDenied);
-    }
-    Ok(parts)
-}
-fn parent(
-    mut root: Arc<dyn Workspace>,
-    path: &str,
-    create: bool,
-) -> Result<(Arc<dyn Workspace>, &str), ToolError> {
-    let mut components = parts(path)?;
-    let name = components.pop().ok_or(PathDenied)?;
-    for part in components {
-        root = root.child(part, create)?;
-    }
-    Ok((root, name))
 }
 fn upload(
     slot: &mut Option<Upload>,

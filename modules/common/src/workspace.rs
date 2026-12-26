@@ -1,3 +1,6 @@
+pub(crate) mod paths;
+mod text;
+mod tree;
 use mcp_registry::{
     Input, Operation as Op, RegistryError, TaskContext, Tool, ToolError, ToolOutput, ToolRegistry,
     ToolSpec, ValidatedArgs,
@@ -93,6 +96,10 @@ impl Tool for Files {
                 root.move_file(name, dest)?;
                 json!({"moved":true})
             }
+            Op::ReadLines => text::read_lines(root, &args)?,
+            Op::TextSearch => text::search(root, &args, ctx)?,
+            Op::Replace => text::replace(root, &args, ctx)?,
+            Op::Tree => tree::inspect(root, &args, ctx)?,
             Op::Info => {
                 let m = root
                     .open(name)?
