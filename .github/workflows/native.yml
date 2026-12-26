@@ -25,3 +25,6 @@ jobs:
       - name: Exercise isolated append-only deployment
         if: runner.os == 'Linux'
         run: bash checks/linux-deployment.sh
+      - name: Check the primary display on an interactive hosted runner
+        if: runner.os == 'Windows'
+        run: ./checks/windows-display.ps1

@@ -34,3 +34,34 @@ for line in lines:
 '
 done
 echo 'Protected deployment and all four streams verified.'
+
+# OS-level negative cases are confined to a fresh scratch subtree. The service
+# itself never receives these paths and no real stream is a test target.
+sudo install -d -m 0755 "$root/check" "$root/check/empty"
+sudo install -o root -g "$group" -m 0620 /dev/null "$root/check/fixture"
+printf 'marker' | sudo tee "$root/check/fixture" >/dev/null
+sudo chattr +a "$root/check/fixture"
+setpriv --no-new-privs python3 - "$root" <<'PY'
+import os, pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+assert re.fullmatch(r"/var/lib/mcp-native\.[a-zA-Z0-9]{8}",str(root))
+assert root.stat().st_uid == 0 and os.geteuid() != 0
+p = root / "check"
+empty, target = p / "empty", p / "fixture"
+ids = [f.stat().st_ino for f in [p, empty, target]]
+for attempt in (lambda: os.rmdir(empty), lambda: os.rename(p, root / "moved"),
+                lambda: os.rename(empty, p / "other"), lambda: os.unlink(target),
+                lambda: os.truncate(target,0), lambda: os.replace(target,p / "replacement")):
+    try:
+        attempt()
+    except PermissionError:
+        continue
+    raise AssertionError("OS permitted an unexpected change")
+assert ids == [f.stat().st_ino for f in [p,empty,target]]
+with target.open("ab") as f:
+    f.write(b" appended")
+    f.flush()
+    os.fsync(f.fileno())
+PY
+test "$(sudo cat "$root/check/fixture")" = 'marker appended'
+echo 'Protected fixture denied six OS mutations and retained its original content.'
