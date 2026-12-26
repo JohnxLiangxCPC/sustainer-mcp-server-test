@@ -65,3 +65,13 @@ with target.open("ab") as f:
 PY
 test "$(sudo cat "$root/check/fixture")" = 'marker appended'
 echo 'Protected fixture denied six OS mutations and retained its original content.'
+
+for level in trace error; do
+    sed -e "s/level = \"info\"/level = \"$level\"/" -e 's/backend = "none"/backend = "auto"/' \
+        -e 's/"filesystem.file.read"/"filesystem.file.read", "desktop.screen.capture"/' \
+        -e 's/queue_capacity = 16/queue_capacity = 1/' \
+        -e 's/queue_timeout_secs = 120/queue_timeout_secs = 1/' "$root/config.toml" |
+        sudo tee "$root/$level.toml" >/dev/null
+done
+sed 's/enabled = true/enabled = false/' "$root/config.toml" | sudo tee "$root/disabled.toml" >/dev/null
+python3 checks/linux-client.py "$root"
