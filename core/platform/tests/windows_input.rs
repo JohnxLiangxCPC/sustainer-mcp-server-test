@@ -81,6 +81,36 @@ fn native_input_into_own_edit_control() {
     );
     pump();
     assert_eq!(handle.scene().unwrap().cursor, p);
+    handle.focus(w).unwrap();
+    let outside = Point {
+        x: w.bounds.x - 1,
+        y: p.y,
+    };
+    assert_eq!(
+        handle.act(w, &Action::Move(outside), &|| false),
+        Err(PlatformError::TargetChanged)
+    );
+    let end = Point {
+        x: p.x + 40,
+        y: p.y,
+    };
+    let drag = Action::Drag {
+        start: p,
+        end,
+        button: Button::Left,
+        steps: 5,
+        duration_ms: 80,
+    };
+    assert_eq!(handle.act(w, &drag, &|| false), Ok(8));
+    pump();
+    assert_eq!(handle.scene().unwrap().cursor, end);
+    for horizontal in [false, true] {
+        assert_eq!(
+            handle.act(w, &Action::Scroll(p, horizontal, 1), &|| false),
+            Ok(2)
+        );
+        pump();
+    }
     assert_eq!(handle.act(w, &Action::Text("A字".into()), &|| false), Ok(4));
     pump();
     let read = || {

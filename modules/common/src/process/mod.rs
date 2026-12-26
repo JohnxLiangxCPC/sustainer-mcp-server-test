@@ -208,8 +208,17 @@ mod tests {
         let (exe, ok, wait) = (
             std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
                 .join("System32/cmd.exe"),
-            vec!["/d", "/c", "echo result & echo problem 1>&2 & exit /b 7"],
-            vec!["/d", "/c", "ping -n 15 127.0.0.1 >nul"],
+            vec![
+                "/d",
+                "/a",
+                "/c",
+                "echo result & echo problem 1>&2 & exit /b 7",
+            ],
+            vec![
+                "/d",
+                "/c",
+                "%SystemRoot%\\System32\\ping.exe -n 15 127.0.0.1 >nul",
+            ],
         );
         let mut p = Program {
             executable: exe,
@@ -221,8 +230,14 @@ mod tests {
             panic!()
         };
         assert_eq!(data["exit_code"], 7);
-        assert!(data["stdout"].as_str().unwrap().contains("result"));
-        assert!(data["stderr"].as_str().unwrap().contains("problem"));
+        assert!(
+            data["stdout"].as_str().unwrap().contains("result"),
+            "{data}"
+        );
+        assert!(
+            data["stderr"].as_str().unwrap().contains("problem"),
+            "{data}"
+        );
         p.args = wait.into_iter().map(String::from).collect();
         p.timeout = Duration::from_millis(200);
         assert_eq!(run(&ctx, &p), Err(Timeout));

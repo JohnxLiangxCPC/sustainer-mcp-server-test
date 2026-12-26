@@ -218,9 +218,9 @@ async fn command_profiles_are_exact_and_headless() {
     cfg.modules.common.commands.insert(
         "version".into(),
         mcp_config::CommandProfile {
-            executable: "/usr/bin/printf".into(),
+            executable: "/usr/bin/dash".into(),
             working_directory: "/usr/bin".into(),
-            args: vec!["example-value".into()],
+            args: vec!["-c".into(), "printf example-value".into()],
             timeout_secs: 3,
         },
     );
@@ -264,9 +264,9 @@ async fn launches_only_approved_applications_and_tracks_exit() {
     c.applications.insert(
         "sample".into(),
         mcp_config::CommandProfile {
-            executable: "/usr/bin/sleep".into(),
+            executable: "/usr/bin/dash".into(),
             working_directory: "/usr/bin".into(),
-            args: vec!["0.5".into()],
+            args: vec!["-c".into(), "sleep 0.5".into()],
             timeout_secs: 0,
         },
     );
