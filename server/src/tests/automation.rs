@@ -18,6 +18,59 @@ impl DesktopBackend for Fake {
     fn supports(&self, _: DesktopCapability) -> bool {
         true
     }
+    fn ui_tree(
+        &self,
+        _: &Window,
+        _: usize,
+        _: usize,
+        _: &dyn Fn() -> bool,
+    ) -> Result<mcp_platform::ui::Tree, PlatformError> {
+        let edit = mcp_platform::ui::Element {
+            path: vec![],
+            runtime: vec![1234],
+            role: "edit".into(),
+            name: "Label".into(),
+            automation_id: "alias".into(),
+            enabled: true,
+            focused: true,
+            protected: false,
+            offscreen: false,
+            actions: vec!["set_text"],
+            selected: None,
+            toggle: None,
+            expanded: None,
+            value: None,
+            bounds: Some(RECT),
+        };
+        let password = mcp_platform::ui::Element {
+            protected: true,
+            name: "secret".into(),
+            path: vec![0],
+            ..edit.clone()
+        };
+        Ok(mcp_platform::ui::Tree {
+            nodes: vec![edit, password],
+            truncated: false,
+        })
+    }
+    fn ui_call(
+        &self,
+        _: &Window,
+        e: &mcp_platform::ui::Element,
+        req: mcp_platform::ui::Request<'_>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<String, PlatformError> {
+        assert!(!e.protected);
+        match req {
+            mcp_platform::ui::Request::Text => Ok("label text".into()),
+            mcp_platform::ui::Request::Action {
+                kind: "set_text",
+                text: Some("ok"),
+                ..
+            } => Ok(String::new()),
+            _ => panic!("unexpected action"),
+        }
+    }
     fn focus(&self, w: &Window) -> Result<(), PlatformError> {
         assert_eq!(w.native, 555);
         Ok(())
@@ -411,5 +464,67 @@ async fn workspace_write_contract_preserves_existing_destinations() {
     assert_eq!(
         std::fs::read_dir(&cfg.logging.directory).unwrap().count(),
         0
+    );
+}
+
+#[tokio::test]
+async fn semantic_elements_are_private_filtered_and_one_use() {
+    let mut c = start(&[
+        "desktop.ui.snapshot",
+        "desktop.ui.search",
+        "desktop.ui.inspect",
+        "desktop.ui.expand",
+        "desktop.ui.read_text",
+        "desktop.ui.action",
+    ])
+    .await;
+    let task =
+        c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();
+    let window=c.call(WIN,json!({"task_id":task})).await["result"]["structuredContent"]["windows"][0]["window_id"].clone();
+    let mut args = json!({"task_id":task,"window_id":window});
+    let result = c.call("common__desktop__ui__snapshot", args.clone()).await;
+    assert!(!result.to_string().contains("secret"));
+    let nodes = &result["result"]["structuredContent"]["elements"];
+    let search = c
+        .call(
+            "common__desktop__ui__search",
+            json!({"task_id":task,"window_id":window,"query":"ALIAS"}),
+        )
+        .await;
+    assert_eq!(
+        search["result"]["structuredContent"]["elements"],
+        json!([nodes[0]])
+    );
+    args["element_id"] = nodes[1]["element_id"].clone();
+    assert_eq!(
+        c.call("common__desktop__ui__read_text", args.clone()).await["result"]["structuredContent"]
+            ["code"],
+        "PATH_DENIED"
+    );
+    args["element_id"] = nodes[0]["element_id"].clone();
+    assert_eq!(
+        c.call("common__desktop__ui__expand", args.clone()).await["result"]["structuredContent"]["elements"]
+            [0],
+        nodes[1]
+    );
+    assert_eq!(
+        c.call("common__desktop__ui__inspect", args.clone()).await["result"]["structuredContent"],
+        nodes[0]
+    );
+    assert_eq!(
+        c.call("common__desktop__ui__read_text", args.clone()).await["result"]["structuredContent"]
+            ["text"],
+        "label text"
+    );
+    args["action"] = json!("set_text");
+    args["text"] = json!("ok");
+    let action = "common__desktop__ui__action";
+    assert_eq!(
+        c.call(action, args.clone()).await["result"]["structuredContent"]["dispatched"],
+        true
+    );
+    assert_eq!(
+        c.call(action, args).await["result"]["structuredContent"]["code"],
+        "TARGET_CHANGED"
     );
 }

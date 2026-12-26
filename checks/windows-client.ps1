@@ -48,7 +48,7 @@ try {
         $names = @($tools | ForEach-Object { $_.name })
         $expected = if ($variant -eq 'disabled') {4} else {5}
         if ($variant -eq 'command') { $expected += 1 }
-        if ($variant -eq 'automation') { $expected += 7 }
+        if ($variant -eq 'automation') { $expected += 11 }
         $capture = 'common__desktop__screen__capture'
         $live = $variant -eq 'auto' -and $names -contains $capture
         if ($live) { $expected += 1 }
@@ -89,6 +89,24 @@ try {
             $stage = 'one-use reference'
             if ((Invoke-FixtureRpc 'tools/call' $click).structuredContent.code -ne 'TARGET_CHANGED') {throw 'Replay accepted'}
             Start-Sleep -Milliseconds 200
+            foreach ($value in @('semantic-check','')) {
+                $stage = 'UIA snapshot'
+                $win = (Invoke-FixtureRpc 'tools/call' $list).structuredContent.windows[0]
+                $tree = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__ui__snapshot';arguments=@{task_id=$id;window_id=$win.window_id}}
+                if (-not $tree.structuredContent.elements) {throw 'UI snapshot failed'}
+                $stage = 'UIA edit search'
+                $search = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__ui__search';arguments=@{task_id=$id;window_id=$win.window_id;role='edit'}}
+                $edit = $search.structuredContent.elements[0]
+                if (-not $edit.element_id -or $edit.actions -notcontains 'set_text') {throw 'Missing edit provider'}
+                if (-not $value) {
+                    $stage = 'UIA read text'
+                    $read = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__ui__read_text';arguments=@{task_id=$id;window_id=$win.window_id;element_id=$edit.element_id}}
+                    if ($read.structuredContent.text.Trim() -ne 'semantic-check') {throw 'Wrong UIA value'}
+                }
+                $stage = 'UIA set text'
+                $action = Invoke-FixtureRpc 'tools/call' @{name='common__desktop__ui__action';arguments=@{task_id=$id;window_id=$win.window_id;element_id=$edit.element_id;action='set_text';text=$value}}
+                if (-not $action.structuredContent.dispatched) {throw 'UIA action failed'}
+            }
             $stage = 'type into own editor'
             $fresh = (Invoke-FixtureRpc 'tools/call' $list).structuredContent.windows[0]
             if (-not $fresh.focused -or $fresh.window_id -eq $w.window_id) {throw 'Observation failed'}

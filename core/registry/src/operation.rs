@@ -9,7 +9,25 @@ enum Field {
     Keys,
     Bool,
     Button,
+    UiAction,
+    Number,
 }
+const UI_ACTIONS: &[&str] = &[
+    "invoke",
+    "focus",
+    "toggle",
+    "select",
+    "expand",
+    "collapse",
+    "set_text",
+    "set_value",
+    "increment",
+    "decrement",
+    "scroll_up",
+    "scroll_down",
+    "scroll_left",
+    "scroll_right",
+];
 impl Field {
     fn schema(self) -> Value {
         match self {
@@ -18,6 +36,8 @@ impl Field {
             Self::Keys => {
                 json!({"type":"array","minItems":2,"maxItems":4,"items":{"type":"string","minLength":1,"maxLength":16}})
             }
+            Self::UiAction => json!({"type":"string","enum":UI_ACTIONS}),
+            Self::Number => json!({"type":"number"}),
             Self::Button => json!({"type":"string","enum":["left","middle","right"]}),
             Self::Bool => json!({"type":"boolean"}),
             Self::Body => json!({"type":"string","maxLength":65536}),
@@ -33,6 +53,8 @@ impl Field {
             Self::Keys => v.as_array().is_some_and(|a| {
                 (2..=4).contains(&a.len()) && a.iter().all(|s| Self::Text(16).accepts(s))
             }),
+            Self::UiAction => v.as_str().is_some_and(|s| UI_ACTIONS.contains(&s)),
+            Self::Number => v.as_f64().is_some_and(f64::is_finite),
             Self::Button => matches!(v.as_str(), Some("left" | "middle" | "right")),
             Self::Bool => v.is_boolean(),
             Self::Body => v
@@ -61,6 +83,12 @@ macro_rules! operations {
 }
 
 operations! {
+    UiTree,"desktop.ui.snapshot","Observe the approved Windows accessibility tree. Returns short-lived elements and supported actions.",false,&[("window_id",Field::Id,true),("max_nodes",Field::Int(1,256),false),("depth",Field::Int(0,16),false)];
+    UiSearch,"desktop.ui.search","Search the current snapshot by name, AutomationId or role.",false,&[("window_id",Field::Id,true),("query",Field::Text(256),false),("role",Field::Text(64),false),("limit",Field::Int(1,128),false)];
+    UiExpand,"desktop.ui.expand","List the immediate children of an observed element in the snapshot.",false,&[("window_id",Field::Id,true),("element_id",Field::Id,true)];
+    UiInspect,"desktop.ui.inspect","Inspect a cached element, including state and supported operations.",false,&[("window_id",Field::Id,true),("element_id",Field::Id,true)];
+    UiRead,"desktop.ui.read_text","Read up to 65536 characters from a live unprotected text or value provider.",false,&[("window_id",Field::Id,true),("element_id",Field::Id,true),("offset",Field::Int(0,65535),false),("length",Field::Int(1,65536),false)];
+    UiAction,"desktop.ui.action","Perform one advertised UIA action in the focused window. Refresh the window and tree after use.",true,&[("window_id",Field::Id,true),("element_id",Field::Id,true),("action",Field::UiAction,true),("text",Field::Body,false),("value",Field::Number,false)];
     SessionCreate,"terminal.session.create","Open a task-owned shell in the workspace using a configured shell name.",true,&[("shell",Field::Text(32),true)];
     SessionList,"terminal.session.list","List only this task’s shell sessions and current operation IDs.",false,&[];
     SessionClose,"terminal.session.close","Stop a shell, its active command and its managed processes.",true,&[("session_id",Field::Id,true)];
@@ -103,6 +131,17 @@ operations! {
 }
 
 impl Operation {
+    pub fn ui(self) -> bool {
+        matches!(
+            self,
+            Self::UiTree
+                | Self::UiSearch
+                | Self::UiExpand
+                | Self::UiInspect
+                | Self::UiRead
+                | Self::UiAction
+        )
+    }
     pub fn terminal(self) -> bool {
         matches!(
             self,

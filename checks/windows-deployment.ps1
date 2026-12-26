@@ -57,7 +57,7 @@ timeout_secs = 5
 "@
     [IO.File]::WriteAllText("$root\command.toml", $profiles)
     Set-FixtureAcl "$root\command.toml" '(R)'
-    $automation = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "system.application.launch", "system.application.status", "desktop.screen.observe", "desktop.window.list", "desktop.window.capture", "desktop.mouse.click", "desktop.keyboard.type"') + @"
+    $automation = $cfg.Replace('"filesystem.file.read"', '"filesystem.file.read", "system.application.launch", "system.application.status", "desktop.screen.observe", "desktop.window.list", "desktop.window.capture", "desktop.mouse.click", "desktop.keyboard.type", "desktop.ui.snapshot", "desktop.ui.search", "desktop.ui.read_text", "desktop.ui.action"') + @"
 
 isolated_desktop = true
 desktop_programs = ['$root\bin\edit.exe']
@@ -168,6 +168,7 @@ working_directory = '$root\bin'
         throw 'Missing platform warning'
     }
     if ((Get-Item "$root\shadow\audit.log").Length -ne 0) { throw 'Unexpected shadow write' }
+    Write-Output 'Verified real UIA snapshot, edit search, set_text and read_text over MCP.'
     Write-Output 'MCP application launch, window capture, click, replay denial and observed text verified.'
     Write-Output 'Windows trusted command and writable working directory rejection verified.'
     Write-Output 'Protected identity, date, storage and terminal simulations verified.'

@@ -12,6 +12,7 @@ pub enum BackendKind {
 pub enum DesktopCapability {
     ScreenCapture,
     Visual,
+    Semantic,
     PhysicalInput,
 }
 

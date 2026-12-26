@@ -43,7 +43,15 @@ impl Shell {
         path.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
         let args: &[&str] = match name {
             "cmd" => &["/d", "/q", "/v:off"],
-            "powershell" | "pwsh" => &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"],
+            // -Command - may defer compound statements until EOF. Own the
+            // line loop and dot-source each complete frame in the same scope.
+            "powershell" | "pwsh" => &[
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "while ($null -ne ($mcpFrame = [Console]::In.ReadLine())) { . ([ScriptBlock]::Create($mcpFrame)) }",
+            ],
             "bash" => &["--noprofile", "--norc"],
             "sh" | "dash" => &[],
             _ => return Err(InvalidArguments),

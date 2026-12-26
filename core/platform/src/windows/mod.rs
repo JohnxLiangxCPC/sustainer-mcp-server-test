@@ -1,5 +1,6 @@
 mod input;
 mod screen;
+mod uia;
 use crate::{BackendKind, DesktopBackend, DesktopCapability, PlatformError, Screenshot};
 
 pub fn select(kind: BackendKind) -> Result<Box<dyn DesktopBackend>, PlatformError> {
@@ -21,6 +22,24 @@ impl DesktopBackend for Windows {
     }
     fn focus(&self, w: &crate::Window) -> Result<(), PlatformError> {
         visual::focus(w)
+    }
+    fn ui_tree(
+        &self,
+        w: &crate::Window,
+        limit: usize,
+        depth: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<crate::ui::Tree, PlatformError> {
+        uia::tree(w, limit, depth, stop)
+    }
+    fn ui_call(
+        &self,
+        w: &crate::Window,
+        e: &crate::ui::Element,
+        req: crate::ui::Request<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, PlatformError> {
+        uia::call(w, e, req, stop)
     }
     fn act(
         &self,

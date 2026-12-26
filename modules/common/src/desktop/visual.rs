@@ -1,4 +1,5 @@
 //! Short-lived references bind each operation to a task and a native generation.
+mod semantic;
 use super::error;
 use mcp_platform::{
     DesktopCapability, Display, PlatformHandle, Window,
@@ -59,6 +60,7 @@ fn resolve<T: Clone>(
 struct Observations {
     displays: Vec<Reference<Display>>,
     windows: Vec<Reference<Window>>,
+    ui: semantic::Snapshot,
 }
 struct Visual {
     spec: ToolSpec,
@@ -169,7 +171,9 @@ impl Tool for Visual {
     }
     fn available(&self) -> Result<(), ToolError> {
         self.platform
-            .require(if self.op.mutates() {
+            .require(if self.op.ui() {
+                DesktopCapability::Semantic
+            } else if self.op.mutates() {
                 DesktopCapability::PhysicalInput
             } else {
                 DesktopCapability::Visual
@@ -192,6 +196,24 @@ impl Tool for Visual {
             .map_err(|_| ToolError::UnknownOutcome)?;
         let scene = self.platform.scene().map_err(error)?;
         let crop = match op {
+            Op::UiTree
+            | Op::UiSearch
+            | Op::UiExpand
+            | Op::UiInspect
+            | Op::UiRead
+            | Op::UiAction => {
+                let w = resolve(&mut seen.windows, ctx, &args["window_id"], op.mutates())?;
+                if !approved(&w, &programs) || !scene.windows.contains(&w) {
+                    return Err(ToolError::TargetChanged);
+                }
+                if op.mutates() {
+                    seen.windows.clear()
+                }
+                return seen
+                    .ui
+                    .execute(&self.platform, ctx, &w, op, &args)
+                    .map(ToolOutput::Data);
+            }
             Op::SessionCreate
             | Op::SessionList
             | Op::SessionClose
@@ -232,6 +254,7 @@ impl Tool for Visual {
                 ));
             }
             Op::Windows => {
+                seen.ui = Default::default();
                 seen.windows = scene
                     .windows
                     .into_iter()
@@ -270,6 +293,7 @@ impl Tool for Visual {
                 }
                 // Any change invalidates sibling window references from this observation.
                 seen.windows.clear();
+                seen.ui = Default::default();
                 if ctx.cancelled() {
                     return Err(ToolError::Cancelled);
                 }

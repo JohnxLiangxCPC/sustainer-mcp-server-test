@@ -12,6 +12,24 @@ pub trait DesktopBackend: Send + Sync {
     fn focus(&self, _window: &crate::Window) -> Result<(), PlatformError> {
         Err(PlatformError::PlatformUnsupported)
     }
+    fn ui_tree(
+        &self,
+        _: &crate::Window,
+        _: usize,
+        _: usize,
+        _: &dyn Fn() -> bool,
+    ) -> Result<crate::ui::Tree, PlatformError> {
+        Err(PlatformError::PlatformUnsupported)
+    }
+    fn ui_call(
+        &self,
+        _: &crate::Window,
+        _: &crate::ui::Element,
+        _: crate::ui::Request<'_>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<String, PlatformError> {
+        Err(PlatformError::PlatformUnsupported)
+    }
     fn act(
         &self,
         _window: &crate::Window,
