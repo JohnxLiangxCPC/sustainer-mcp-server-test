@@ -4,7 +4,7 @@ use mcp_config::{Backend, Config};
 use mcp_registry::Program;
 use mcp_registry::{FileId, Input, Request, Tool, ToolError, ToolRegistry, ValidatedArgs};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::File,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -96,6 +96,7 @@ pub struct Policy {
     programs: Arc<[PathBuf]>,
     allowed: BTreeMap<String, Arc<dyn Tool>>,
     roots: Vec<Root>,
+    shared_roots: HashSet<FileId>,
     limit: usize,
     logs: PathBuf,
 }
@@ -105,6 +106,7 @@ impl Policy {
         let c = &cfg.modules.common;
         let mut policy = Self {
             workspace: None,
+            shared_roots: HashSet::new(),
             shells: Default::default(),
             terminal_path: Default::default(),
             commands: Default::default(),
@@ -232,6 +234,15 @@ impl Policy {
             }
             if policy.allowed.insert(key, tool).is_some() {
                 return Err(ToolError::UnknownTool);
+            }
+        }
+        // Evaluate both directions by native identity once all roots are pinned.
+        // An ancestor read root conservatively shares the entire workspace lock.
+        if let Some(work) = &policy.workspace {
+            for root in &policy.roots {
+                if contains(&root.path, work.id)? || contains(&work.path, root.id)? {
+                    policy.shared_roots.insert(root.id);
+                }
             }
         }
         Ok(policy)
@@ -366,6 +377,7 @@ impl Policy {
         Ok(ValidatedArgs::File {
             file,
             identity,
+            overlaps_workspace: self.shared_roots.contains(&root.id),
             limit: self.limit,
         })
     }
@@ -382,6 +394,7 @@ mod tests {
         let (handle, id) = directory(&path).unwrap();
         Policy {
             workspace: None,
+            shared_roots: HashSet::new(),
             shells: Default::default(),
             terminal_path: Default::default(),
             commands: Default::default(),

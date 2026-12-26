@@ -170,10 +170,7 @@ impl Config {
             )?;
         }
         let s = &self.scheduler;
-        require(
-            s.max_concurrent_tasks == 1,
-            "scheduler.max_concurrent_tasks",
-        )?;
+        require(s.max_concurrent_tasks > 0, "scheduler.max_concurrent_tasks")?;
         require(s.queue_capacity > 0, "scheduler.queue_capacity")?;
         for (value, key) in [
             (s.queue_timeout_secs, "scheduler.queue_timeout_secs"),
@@ -270,6 +267,24 @@ mod tests {
     const EXAMPLE: &str = include_str!("../../../config.toml");
 
     #[test]
+    fn concurrent_slots_are_explicit() {
+        assert_eq!(
+            Config::parse(EXAMPLE)
+                .unwrap()
+                .scheduler
+                .max_concurrent_tasks,
+            1
+        );
+        let edited = EXAMPLE.replace("max_concurrent_tasks = 1", "max_concurrent_tasks = 3");
+        assert_eq!(
+            Config::parse(&edited)
+                .unwrap()
+                .scheduler
+                .max_concurrent_tasks,
+            3
+        );
+    }
+    #[test]
     fn native_example_and_default_deny() {
         assert!(Config::parse(EXAMPLE).unwrap().modules.common.enabled);
         let input = EXAMPLE.split("[modules.common]").next().unwrap();
@@ -288,7 +303,7 @@ mod tests {
         for (from, to) in [
             ("schema_version = 1", "schema_version = 2"),
             ("queue_capacity = 16", "queue_capacity = 0"),
-            ("max_concurrent_tasks = 1", "max_concurrent_tasks = 2"),
+            ("max_concurrent_tasks = 1", "max_concurrent_tasks = 0"),
             ("idle_timeout_secs = 300", "idle_timeout_secs = 0"),
             ("max_read_bytes = 1048576", "max_read_bytes = 0"),
             ("filesystem.file.read", "*"),

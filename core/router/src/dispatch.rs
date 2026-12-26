@@ -46,7 +46,7 @@ impl Default for CallControl {
 
 struct Runtime {
     disconnected: HashSet<Uuid>,
-    active: Option<(Uuid, Uuid, Uuid)>, // connection, request, task
+    active: HashMap<(Uuid, Uuid), Uuid>, // (connection, request) -> task
 
     scheduler: Scheduler,
     reported: HashMap<Uuid, State>,
@@ -61,7 +61,7 @@ pub struct Router {
 
 enum Operation {
     Manage(&'static str, Option<Uuid>),
-    Call(Arc<dyn Tool>, Uuid, ValidatedArgs),
+    Call(Arc<dyn Tool>, Uuid, Uuid, ValidatedArgs),
 }
 
 impl Router {
@@ -77,7 +77,7 @@ impl Router {
             runtime: Mutex::new(Runtime {
                 scheduler: Scheduler::new(&cfg.scheduler),
                 disconnected: HashSet::new(),
-                active: None,
+                active: HashMap::new(),
                 reported: HashMap::new(),
                 quarantined: false,
             }),
@@ -145,11 +145,11 @@ impl Router {
         r.tool_id = Some(tool.spec().id);
         tool.available().map_err(|_| ToolError::UnknownTool)?;
         let (id, req) = tool.spec().parse(args)?;
-        {
+        let instance = {
             let mut rt = self.runtime.lock().unwrap();
             rt.scheduler.tick(Instant::now());
-            rt.scheduler.ready(owner, id)?;
-        }
+            rt.scheduler.instance(owner, id)?
+        };
         r.task_id = Some(id);
         let validated = self.policy.authorize(req)?;
         #[cfg(windows)]
@@ -162,7 +162,7 @@ impl Router {
             mcp_logging::check_installation(&profile.executable, &profile.cwd)
                 .map_err(|_| ToolError::PathDenied)?;
         }
-        Ok(Operation::Call(tool, id, validated))
+        Ok(Operation::Call(tool, id, instance, validated))
     }
 
     /// Run from a blocking worker. A dropped MCP future cannot release a live native operation.
@@ -269,10 +269,8 @@ impl Router {
         if cancel {
             control.cancelled.store(true, Ordering::Release);
         }
-        let (connection, request_id, id) = rt.active?;
-        if connection != owner || request_id != control.request_id {
-            return None;
-        }
+        let request_id = control.request_id;
+        let &id = rt.active.get(&(owner, request_id))?;
         let now = Instant::now();
         if cancel {
             rt.scheduler.cancel(owner, id, now).ok()?;
@@ -320,17 +318,26 @@ impl Router {
                 r.task_id = snapshot.task_id.parse().ok();
                 Ok(Output::Task(snapshot))
             }
-            Operation::Call(tool, id, args) => {
+            Operation::Call(tool, id, instance, args) => {
+                let claims = args.claims();
                 let ctx = {
                     let mut rt = self.runtime.lock().unwrap();
                     if rt.disconnected.contains(&owner) || control.cancelled.load(Ordering::Acquire)
                     {
                         return Err(ToolError::Cancelled);
                     }
-                    let ctx =
-                        rt.scheduler
-                            .begin(owner, id, args.claim(), tool.spec().timeout, now)?;
-                    rt.active = Some((owner, r.request_id, id));
+                    if rt.active.contains_key(&(owner, r.request_id)) {
+                        return Err(ToolError::TaskBusy);
+                    }
+                    let ctx = rt.scheduler.acquire(
+                        owner,
+                        id,
+                        instance,
+                        &claims,
+                        tool.spec().timeout,
+                        Instant::now(),
+                    )?;
+                    rt.active.insert((owner, r.request_id), id);
                     ctx
                 };
                 let result = self.observe(*r).and_then(|_| {
@@ -344,7 +351,7 @@ impl Router {
                     matches!(e, ToolError::SessionUnavailable | ToolError::UnknownOutcome)
                 });
                 let mut rt = self.runtime.lock().unwrap();
-                rt.active = None;
+                rt.active.remove(&(owner, r.request_id));
                 rt.scheduler.returned(id, fatal, Instant::now())?;
                 result.map(Output::Application)
             }

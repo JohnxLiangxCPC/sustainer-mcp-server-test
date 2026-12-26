@@ -144,6 +144,7 @@ pub enum ValidatedArgs {
     File {
         file: File,
         identity: FileId,
+        overlaps_workspace: bool,
         limit: usize,
     },
     Screen,
@@ -176,7 +177,75 @@ pub struct ResourceClaim {
     pub hold: Hold,
 }
 
+impl ResourceClaim {
+    pub fn conflicts(self, other: Self) -> bool {
+        self.key == other.key && (self.mode == Mode::Exclusive || other.mode == Mode::Exclusive)
+    }
+}
+
 impl ValidatedArgs {
+    /// The complete set is determined by authorized handles and operation type.
+    /// The client never specifies a lock key or scope.
+    pub fn claims(&self) -> Vec<ResourceClaim> {
+        use Hold::{Call, Task};
+        use Mode::{Exclusive, SharedRead};
+        use Resource::{Desktop, Workspace};
+        let primary = self.claim();
+        let mut claims = vec![primary];
+        match self {
+            Self::File {
+                overlaps_workspace: true,
+                ..
+            } => {
+                claims.push(ResourceClaim {
+                    key: Workspace,
+                    mode: SharedRead,
+                    hold: Call,
+                });
+            }
+            Self::Terminal { .. } => {
+                // A background command may outlive the call that started it.
+                claims.push(ResourceClaim {
+                    key: Workspace,
+                    mode: Exclusive,
+                    hold: primary.hold,
+                });
+                if cfg!(windows) {
+                    claims.push(ResourceClaim {
+                        key: Desktop,
+                        mode: Exclusive,
+                        hold: primary.hold,
+                    });
+                }
+            }
+            Self::Program { op, .. } => {
+                if *op == Operation::Run {
+                    claims.push(ResourceClaim {
+                        key: Workspace,
+                        mode: Exclusive,
+                        hold: Call,
+                    });
+                    if cfg!(windows) {
+                        claims.push(ResourceClaim {
+                            key: Desktop,
+                            mode: Exclusive,
+                            hold: Call,
+                        });
+                    }
+                } else {
+                    claims.push(ResourceClaim {
+                        key: Desktop,
+                        mode: Exclusive,
+                        hold: Task,
+                    });
+                }
+            }
+            _ => {}
+        }
+        claims
+    }
+
+    /// Primary resource for inspection. Dispatch must acquire the full set.
     pub fn claim(&self) -> ResourceClaim {
         match self {
             Self::Workspace { op, .. } => ResourceClaim {
@@ -187,6 +256,14 @@ impl ValidatedArgs {
                     Mode::SharedRead
                 },
                 hold: Hold::Call,
+            },
+            Self::Terminal {
+                op: Operation::SessionCreate,
+                ..
+            } => ResourceClaim {
+                key: Resource::Process,
+                mode: Mode::Exclusive,
+                hold: Hold::Task,
             },
             Self::Terminal { .. } | Self::Program { .. } => ResourceClaim {
                 key: Resource::Process,
@@ -210,11 +287,16 @@ impl ValidatedArgs {
 #[derive(Clone)]
 pub struct TaskContext {
     pub id: Uuid,
+    instance: Uuid,
     stop: Arc<AtomicBool>,
     state: Arc<std::sync::Mutex<TaskState>>,
 }
 type TaskState = std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any + Send>>;
 impl TaskContext {
+    /// Fresh on requeue even if the client-facing task ID is preserved.
+    pub fn instance(&self) -> Uuid {
+        self.instance
+    }
     /// Handlers share bounded state only within the owning scheduler task.
     pub fn with_state<T: Default + Send + 'static, R>(
         &self,
@@ -236,6 +318,7 @@ impl TaskContext {
     pub fn new(id: Uuid) -> Self {
         Self {
             id,
+            instance: Uuid::new_v4(),
             stop: Arc::default(),
             state: Arc::default(),
         }

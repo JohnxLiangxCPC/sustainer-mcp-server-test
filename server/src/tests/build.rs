@@ -46,6 +46,62 @@ async fn put(c: &mut Client, id: &Value, path: &str, data: &[u8]) -> Value {
     call(c, id, UploadFinish, json!({"upload_id":u})).await
 }
 
+#[test]
+fn claims_follow_directory_identities_and_process_lifetimes() {
+    use mcp_registry::{Hold, Mode, Request, Resource, ValidatedArgs};
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("input");
+    let nested = root.join("project");
+    let outside = tmp.path().join("other");
+    for dir in [&nested, &outside] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("file"), "ok").unwrap();
+    }
+    transfer_config(&mut cfg, &root);
+    cfg.modules
+        .common
+        .functions
+        .push("filesystem.file.read".into());
+    cfg.modules.common.read_roots = vec![root, nested, outside];
+    let policy = mcp_permission::Policy::build(&cfg, &r).unwrap();
+    let read = |n, path: &str| {
+        policy
+            .authorize(Request::File {
+                root_index: Some(n),
+                path: path.into(),
+            })
+            .unwrap()
+            .claims()
+    };
+    let shared = read(0, "project/file");
+    assert_eq!(shared, read(1, "file"));
+    assert_eq!(shared.len(), 2);
+    assert_eq!(read(2, "file").len(), 1);
+    let upload = policy
+        .authorize(Request::Operation(Operation::UploadFinish, json!({})))
+        .unwrap();
+    assert!(shared.iter().any(|claim| claim.conflicts(upload.claim())));
+    assert!(shared.iter().all(|c| c.mode == Mode::SharedRead));
+    let ValidatedArgs::Workspace { root, .. } = upload else {
+        unreachable!()
+    };
+    let claims = ValidatedArgs::Terminal {
+        op: Operation::SessionCreate,
+        args: json!({}),
+        root,
+        shell: None,
+        path: vec![],
+    }
+    .claims();
+    for key in [Resource::Process, Resource::Workspace] {
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.key == key && c.hold == Hold::Task && c.mode == Mode::Exclusive)
+        );
+    }
+}
+
 #[tokio::test]
 async fn binary_chunks_nested_paths_and_integrity() {
     use Operation::*;

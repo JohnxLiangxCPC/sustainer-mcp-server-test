@@ -29,7 +29,7 @@ impl<T> Reference<T> {
     fn new(ctx: &TaskContext, target: T) -> Self {
         Self {
             id: Uuid::new_v4(),
-            owner: ctx.id,
+            owner: ctx.instance(),
             observed: Instant::now(),
             target,
         }
@@ -48,7 +48,7 @@ fn resolve<T: Clone>(
     refs.retain(|r| r.observed.elapsed() < TTL);
     let index = refs
         .iter()
-        .position(|r| r.id == id && r.owner == ctx.id)
+        .position(|r| r.id == id && r.owner == ctx.instance())
         .ok_or(ToolError::TargetChanged)?;
     Ok(if consume {
         refs.swap_remove(index).target
@@ -407,6 +407,11 @@ fn expiry_and_replay_require_a_fresh_observation() {
     let current = json!(items[1].id.to_string());
     assert_eq!(
         resolve(&mut items, &task, &expired, false),
+        Err(ToolError::TargetChanged)
+    );
+    let requeued = TaskContext::new(task.id);
+    assert_eq!(
+        resolve(&mut items, &requeued, &current, false),
         Err(ToolError::TargetChanged)
     );
     assert_eq!(resolve(&mut items, &task, &current, true), Ok(2));

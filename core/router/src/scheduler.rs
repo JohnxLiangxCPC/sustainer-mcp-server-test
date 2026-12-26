@@ -3,7 +3,7 @@ use mcp_logging::Metrics;
 use mcp_registry::{Hold, ResourceClaim, TaskContext, ToolError};
 use serde::Serialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -42,6 +42,13 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     pub manual_review: bool,
+    /// A new generation invalidates session, upload and observation IDs.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub requeues: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 struct Task {
@@ -53,6 +60,9 @@ struct Task {
     call_timeout: Duration,
     reason: Option<ToolError>,
     locks: Vec<ResourceClaim>,
+    // Record only denied requests for persistent locks. No call waits here.
+    blocked_by: Vec<Uuid>,
+    requeues: u64,
 }
 impl Task {
     fn transition(&mut self, state: State, now: Instant) {
@@ -64,6 +74,7 @@ impl Task {
         if state.terminal() {
             self.ctx.release();
             self.locks.clear();
+            self.blocked_by.clear();
         }
     }
     fn stop(&mut self, error: ToolError, now: Instant) {
@@ -94,7 +105,8 @@ impl Task {
 pub struct Scheduler {
     tasks: HashMap<Uuid, Task>,
     queue: VecDeque<Uuid>,
-    slot: Option<Uuid>,
+    slots: Vec<Uuid>,
+    limit: usize,
     capacity: usize,
     queue_timeout: Duration,
     idle: Duration,
@@ -108,7 +120,8 @@ impl Scheduler {
         Self {
             tasks: HashMap::new(),
             queue: VecDeque::new(),
-            slot: None,
+            slots: Vec::new(),
+            limit: cfg.max_concurrent_tasks,
             capacity: cfg.queue_capacity,
             queue_timeout: Duration::from_secs(cfg.queue_timeout_secs),
             idle: Duration::from_secs(cfg.idle_timeout_secs),
@@ -123,7 +136,12 @@ impl Scheduler {
         self.tasks.retain(|_, task| {
             let elapsed = now.saturating_duration_since(task.since);
             let expired = match task.state {
-                State::Queued => elapsed >= self.queue_timeout,
+                State::Queued => {
+                    elapsed >= self.queue_timeout
+                        || task
+                            .started
+                            .is_some_and(|start| now.saturating_duration_since(start) >= self.total)
+                }
                 State::Running | State::Ready => {
                     let limit = if task.state == State::Running {
                         task.call_timeout
@@ -151,21 +169,17 @@ impl Scheduler {
     fn promote(&mut self, now: Instant) {
         self.queue
             .retain(|id| self.tasks.get(id).is_some_and(|t| t.state == State::Queued));
-        if self
-            .slot
-            .is_some_and(|id| self.tasks.get(&id).is_none_or(|t| t.state.terminal()))
-        {
-            self.slot = None;
-        }
-        if !self.manual
-            && self.slot.is_none()
-            && let Some(id) = self.queue.pop_front()
-        {
+        self.slots
+            .retain(|id| self.tasks.get(id).is_some_and(|t| !t.state.terminal()));
+        while !self.manual && self.slots.len() < self.limit {
+            let Some(id) = self.queue.pop_front() else {
+                break;
+            };
             self.tasks
                 .get_mut(&id)
                 .unwrap()
                 .transition(State::Ready, now);
-            self.slot = Some(id);
+            self.slots.push(id);
         }
     }
 
@@ -174,7 +188,7 @@ impl Scheduler {
         if self.manual {
             return Err(ToolError::UnknownOutcome);
         }
-        if self.slot.is_some() && self.queue.len() >= self.capacity {
+        if self.slots.len() >= self.limit && self.queue.len() >= self.capacity {
             return Err(ToolError::QueueFull);
         }
         let id = Uuid::new_v4();
@@ -189,6 +203,8 @@ impl Scheduler {
                 call_timeout: Duration::ZERO,
                 reason: None,
                 locks: Vec::new(),
+                blocked_by: vec![],
+                requeues: 0,
             },
         );
         self.queue.push_back(id);
@@ -214,6 +230,7 @@ impl Scheduler {
             queue_position: self.queue.iter().position(|q| q == &id).map(|i| i + 1),
             reason: t.reason.map(ToolError::code),
             manual_review: self.manual,
+            requeues: t.requeues,
         })
     }
 
@@ -247,7 +264,11 @@ impl Scheduler {
     }
 
     pub fn ready(&mut self, owner: Uuid, id: Uuid) -> Result<()> {
-        match self.owned(owner, id)?.state {
+        let state = self.owned(owner, id)?.state;
+        if self.manual {
+            return Err(ToolError::UnknownOutcome);
+        }
+        match state {
             State::Ready => Ok(()),
             State::Running => Err(ToolError::TaskBusy),
             _ => Err(ToolError::TaskNotReady),
@@ -261,19 +282,128 @@ impl Scheduler {
         timeout: Duration,
         now: Instant,
     ) -> Result<TaskContext> {
-        self.tick(now);
+        let instance = self.instance(owner, id)?;
+        self.acquire(owner, id, instance, &[claim], timeout, now)
+    }
+
+    pub(crate) fn instance(&mut self, owner: Uuid, id: Uuid) -> Result<Uuid> {
         self.ready(owner, id)?;
-        let t = self.owned(owner, id)?;
-        if let Some(held) = t.locks.iter().find(|l| l.key == claim.key) {
-            if *held != claim {
-                return Err(ToolError::ResourceBusy);
+        Ok(self.tasks[&id].ctx.instance())
+    }
+
+    /// Check the entire set before retaining anything. The caller owns the
+    /// scheduler mutex across both phases, including task generation validation.
+    pub(crate) fn acquire(
+        &mut self,
+        owner: Uuid,
+        id: Uuid,
+        instance: Uuid,
+        claims: &[ResourceClaim],
+        timeout: Duration,
+        now: Instant,
+    ) -> Result<TaskContext> {
+        self.tick(now);
+        if self.instance(owner, id)? != instance {
+            return Err(ToolError::TaskNotReady);
+        }
+        let mut blockers = vec![];
+        let mut denied = false;
+        for &other in &self.slots {
+            if other == id {
+                continue;
             }
-        } else {
-            t.locks.push(claim);
+            for held in &self.tasks[&other].locks {
+                if claims.iter().any(|claim| held.conflicts(*claim)) {
+                    denied = true;
+                    if held.hold == Hold::Task {
+                        blockers.push(other);
+                        break;
+                    }
+                }
+            }
+        }
+        let t = self.tasks.get_mut(&id).unwrap();
+        t.blocked_by = blockers;
+        if denied {
+            if !t.blocked_by.is_empty()
+                && let Some(victim) = self.cycle_victim(id)
+            {
+                self.requeue(victim, now);
+            }
+            return Err(ToolError::ResourceBusy);
+        }
+        for &claim in claims {
+            if !t.locks.iter().any(|held| {
+                held.key == claim.key
+                    && (held.mode == claim.mode || held.mode == mcp_registry::Mode::Exclusive)
+                    && (held.hold == claim.hold || held.hold == Hold::Task)
+            }) {
+                t.locks.push(claim);
+            }
         }
         t.call_timeout = timeout;
         t.transition(State::Running, now);
         Ok(t.ctx.clone())
+    }
+
+    // Only ready tasks can be part of a cycle. A running or draining worker
+    // retains its claims until it actually returns, regardless of contention.
+    fn cycle_victim(&self, start: Uuid) -> Option<Uuid> {
+        let mut reachable = HashSet::new();
+        let mut pending = vec![start];
+        let mut reverse: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            let Some(t) = self.tasks.get(&id).filter(|t| t.state == State::Ready) else {
+                continue;
+            };
+            for &other in &t.blocked_by {
+                reverse.entry(other).or_default().push(id);
+                pending.push(other);
+            }
+        }
+        // Traverse back to identify members of the cycle containing start.
+        let mut cycle = HashSet::new();
+        pending.push(start);
+        while let Some(id) = pending.pop() {
+            if cycle.insert(id)
+                && let Some(parents) = reverse.get(&id)
+            {
+                pending.extend(parents.iter().copied());
+            }
+        }
+        if cycle.len() < 2 {
+            return None;
+        }
+        self.slots
+            .iter()
+            .rev()
+            .find(|id| cycle.contains(id))
+            .copied()
+    }
+
+    fn requeue(&mut self, id: Uuid, now: Instant) {
+        let task = self.tasks.get_mut(&id).unwrap();
+        debug_assert_eq!(task.state, State::Ready);
+        task.ctx.release();
+        task.locks.clear();
+        task.blocked_by.clear();
+        task.ctx = TaskContext::new(id);
+        task.requeues += 1;
+        // Keep the original total deadline and owner. Only queue time restarts.
+        task.transition(State::Queued, now);
+        self.slots.retain(|&other| other != id);
+        for other in &self.slots {
+            self.tasks
+                .get_mut(other)
+                .unwrap()
+                .blocked_by
+                .retain(|&key| key != id);
+        }
+        self.queue.push_back(id);
+        self.promote(now);
     }
 
     /// Called only by the worker after the native operation has stopped.
@@ -303,14 +433,15 @@ impl Scheduler {
         reason.map_or(Ok(()), Err)
     }
     pub fn metrics(&self) -> Metrics {
-        let active = self.slot.and_then(|id| self.tasks.get(&id));
+        let active = self.slots.iter().map(|id| &self.tasks[id]);
         Metrics {
             queue_depth: self.queue.len(),
-            running_tasks: usize::from(
-                active.is_some_and(|t| matches!(t.state, State::Running | State::Draining)),
-            ),
+            running_tasks: active
+                .clone()
+                .filter(|t| matches!(t.state, State::Running | State::Draining))
+                .count(),
             timeouts: self.timeouts,
-            resources: active.map_or(0, |t| t.locks.len()),
+            resources: active.map(|t| t.locks.len()).sum(),
         }
     }
     pub fn manual_review(&self) -> bool {
@@ -339,6 +470,116 @@ mod tests {
     }
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    use mcp_registry::{FileId, Mode, Resource};
+    fn lock(key: Resource, mode: Mode, hold: Hold) -> ResourceClaim {
+        ResourceClaim { key, mode, hold }
+    }
+
+    #[test]
+    fn atomic_admission_read_sharing_and_no_partial_locks() {
+        let (mut s, owner, now) = (scheduler(), Uuid::new_v4(), Instant::now());
+        s.limit = 3;
+        let [a, b, c] = std::array::from_fn(|_| id(s.create(owner, now).unwrap()));
+        let read = lock(Resource::File(FileId(10, 9)), Mode::SharedRead, Hold::Call);
+        let write = ResourceClaim {
+            mode: Mode::Exclusive,
+            ..read
+        };
+        let other = lock(Resource::Workspace, Mode::Exclusive, Hold::Task);
+        s.begin(owner, a, read, secs(5), now).unwrap();
+        s.begin(owner, b, read, secs(5), now).unwrap();
+        let token = s.instance(owner, c).unwrap();
+        assert!(matches!(
+            s.acquire(owner, c, token, &[other, write], secs(5), now),
+            Err(ToolError::ResourceBusy)
+        ));
+        assert_eq!(s.metrics().running_tasks, 2);
+        assert_eq!(s.metrics().resources, 2);
+        s.returned(b, None, now).unwrap();
+        s.begin(owner, b, other, secs(5), now).unwrap();
+        s.returned(b, None, now).unwrap();
+        assert!(matches!(
+            s.begin(owner, c, write, secs(5), now),
+            Err(ToolError::ResourceBusy)
+        ));
+        s.returned(a, None, now).unwrap();
+        s.begin(owner, c, write, secs(5), now).unwrap();
+        s.returned(c, None, now).unwrap();
+        assert_eq!(s.metrics().resources, 1);
+    }
+
+    #[test]
+    fn newest_cycle_participant_requeues_behind_fifo_and_loses_old_state() {
+        for reverse in [true, false] {
+            let (mut s, owner, now) = (scheduler(), Uuid::new_v4(), Instant::now());
+            s.limit = 2;
+            let [a, b, c] = std::array::from_fn(|_| id(s.create(owner, now).unwrap()));
+            let x = lock(Resource::Desktop, Mode::Exclusive, Hold::Task);
+            let y = lock(Resource::Workspace, Mode::Exclusive, Hold::Task);
+            s.begin(owner, a, x, secs(5), now).unwrap();
+            s.returned(a, None, now).unwrap();
+            let old = s.begin(owner, b, y, secs(5), now).unwrap();
+            old.with_state(|value: &mut usize| {
+                *value = 5;
+                Ok(())
+            })
+            .unwrap();
+            s.returned(b, None, now).unwrap();
+            let mut requests = [(a, y), (b, x)];
+            if reverse {
+                requests.reverse()
+            }
+            for (id, claim) in requests {
+                assert!(matches!(
+                    s.begin(owner, id, claim, secs(5), now),
+                    Err(ToolError::ResourceBusy)
+                ));
+            }
+            assert!(old.cancelled());
+            let status = s.status(owner, b).unwrap();
+            assert_eq!((status.queue_position, status.requeues), (Some(1), 1));
+            assert_eq!(s.status(owner, c).unwrap().state, State::Ready);
+            assert_eq!(s.metrics().resources, 1);
+            s.begin(owner, a, y, secs(5), now).unwrap();
+            s.returned(a, None, now).unwrap();
+            s.finish(owner, a, now).unwrap();
+            assert!(matches!(
+                s.acquire(owner, b, old.instance(), &[x], secs(5), now),
+                Err(ToolError::TaskNotReady)
+            ));
+            let fresh = s.begin(owner, b, x, secs(5), now).unwrap();
+            assert_eq!(fresh.with_state(|n: &mut usize| Ok(*n)).unwrap(), 0);
+            assert_eq!(s.status(owner, b).unwrap().requeues, 1);
+        }
+    }
+
+    #[test]
+    fn disconnect_and_quarantine_preserve_other_slots_and_block_new_work() {
+        let (mut s, owner, other, now) =
+            (scheduler(), Uuid::new_v4(), Uuid::new_v4(), Instant::now());
+        s.limit = 2;
+        s.idle = secs(300);
+        s.total = secs(300);
+        let a = id(s.create(owner, now).unwrap());
+        let b = id(s.create(other, now).unwrap());
+        let x = ValidatedArgs::Screen.claim();
+        let active = s.begin(owner, a, x, secs(120), now).unwrap();
+        s.disconnect(owner, now);
+        assert!(active.cancelled());
+        assert!(matches!(
+            s.begin(other, b, x, secs(5), now),
+            Err(ToolError::ResourceBusy)
+        ));
+        s.ready(other, b).unwrap();
+        s.tick(now + CLEANUP);
+        assert_eq!(s.ready(other, b), Err(ToolError::UnknownOutcome));
+        assert_eq!(
+            s.cancel(other, b, now + CLEANUP).unwrap().state,
+            State::Cancelled
+        );
+        assert_eq!(s.metrics().running_tasks, 1);
     }
 
     #[test]
@@ -410,6 +651,6 @@ mod tests {
         s.create(owner, t + secs(3)).unwrap();
         s.create(owner, t + secs(3)).unwrap();
         s.disconnect(owner, t + secs(4));
-        assert!(s.slot.is_none() && s.queue.is_empty());
+        assert!(s.slots.is_empty() && s.queue.is_empty());
     }
 }
