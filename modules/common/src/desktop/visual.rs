@@ -246,6 +246,7 @@ impl Tool for Visual {
             | Op::Tree
             | Op::ReadLines
             | Op::TextSearch
+            | Op::ProjectCreate
             | Op::Replace
             | Op::Info
             | Op::Launch

@@ -15,7 +15,7 @@ fn read_text(file: &mut File) -> Result<String, ToolError> {
     String::from_utf8(bytes).map_err(|_| ToolError::InvalidUtf8)
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 

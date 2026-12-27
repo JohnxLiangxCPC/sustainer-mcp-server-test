@@ -149,6 +149,7 @@ operations! {
     UploadAbort,"transfer.upload.abort","Discard this task’s pending in-memory upload.",true,&[("upload_id",Field::Id,true)];
     Download,"transfer.download.chunk","Read up to 192 KiB as base64 at a workspace byte offset.",false,&[("path",Field::Text(1024),true),("offset",Field::Int(0,1073741824),true),("length",Field::Int(1,196608),false)];
     Digest,"transfer.file.info","Get size and SHA-256 of a regular workspace artifact up to 1 GiB.",false,&[("path",Field::Text(1024),true)];
+    ProjectCreate,"filesystem.project.create_file","Create one new UTF-8 project file (up to 64 KiB). Use a relative / path. Set create_parents=true for missing directories. Never overwrites. Returns bytes and sha256.",true,&[("path",Field::Text(1024),true),("text",Field::Body,true),("create_parents",Field::Bool,false)];
     Create,"filesystem.file.create","Create a new UTF-8 workspace file without overwrite.",true,&[("name",Field::Text(255),true),("text",Field::Body,true)];
     Edit,"filesystem.file.edit","Replace the UTF-8 contents of an existing workspace file.",true,&[("name",Field::Text(255),true),("text",Field::Body,true)];
     Copy,"filesystem.file.copy","Copy one workspace file to a new name.",true,&[("name",Field::Text(255),true),("destination",Field::Text(255),true)];
@@ -251,6 +252,7 @@ impl Operation {
                     | Self::List
                     | Self::Search
                     | Self::Tree
+                    | Self::ProjectCreate
                     | Self::ReadLines
                     | Self::TextSearch
                     | Self::Replace

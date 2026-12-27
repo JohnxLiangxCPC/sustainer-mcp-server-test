@@ -147,3 +147,73 @@ fn deployed_primary_display() {
     }
     s.finish(id);
 }
+
+/// Requires a disposable Linux worker with an empty workspace and a trusted
+/// system Python. No host file API writes to the server's workspace.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated Python build deployment"]
+fn deployed_python_project() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut s = Session::start();
+    let id = s.create();
+    let mut invoke = |op: &str, mut args: Value| {
+        args["task_id"] = id.clone();
+        let result = s.call(&format!("common__{}", op.replace('.', "__")), args);
+        assert_eq!(result["isError"], false, "failed operation {op}");
+        result["structuredContent"].clone()
+    };
+    let path = "smoke/parts.py";
+    let create = "filesystem.project.create_file";
+    let initial = invoke(
+        create,
+        json!({"path":path,"create_parents":true,
+        "text":"def refs(row):\n    return row.split(',')\n"}),
+    );
+    invoke(
+        create,
+        json!({"path":"smoke/test_parts.py","text":concat!(
+        "import unittest, parts\n",
+        "class Parts(unittest.TestCase):\n",
+        "    def test_group(self):\n",
+        "        self.assertEqual(parts.refs('R1, R2'), ['R1', 'R2'])\n")}),
+    );
+    let sid = invoke("terminal.session.create", json!({"shell":"sh"}))["session_id"].clone();
+    invoke(
+        "terminal.directory.set",
+        json!({"session_id":sid,"path":"smoke"}),
+    );
+    let test = json!({"session_id":sid,"command":"python3 -B -m unittest -v"});
+    let red = invoke("terminal.command.execute", test.clone());
+    assert_eq!(red["exit_code"], 1);
+    assert!(red["stderr"].as_str().unwrap().contains("AssertionError"));
+    let current = invoke("filesystem.file.read_lines", json!({"path":path}));
+    assert_eq!(initial["sha256"], current["sha256"]);
+    let mut patch = json!({"path":path,"expected_sha256":current["sha256"],
+        "old_text":"row.split(',')","new_text":"[ref.strip() for ref in row.split(',')]"});
+    let preview = invoke("filesystem.file.replace", patch.clone());
+    assert_eq!(preview["applied"], false);
+    patch["dry_run"] = json!(false);
+    let updated = invoke("filesystem.file.replace", patch);
+    assert_eq!(updated["applied"], true);
+    assert_eq!(updated["sha256"], preview["sha256"]);
+    let green = invoke("terminal.command.execute", test);
+    assert_eq!(green["exit_code"], 0);
+    assert!(green["stderr"].as_str().unwrap().contains("Ran 1 test"));
+    let run = invoke(
+        "terminal.command.execute",
+        json!({"session_id":sid,"command":
+        "python3 -B -c \"import parts; print(len(parts.refs('R1, R2')))\" > count.txt"}),
+    );
+    assert_eq!(run["exit_code"], 0);
+    let file = invoke(
+        "transfer.download.chunk",
+        json!({"path":"smoke/count.txt","offset":0}),
+    );
+    assert_eq!(
+        STANDARD.decode(file["data"].as_str().unwrap()).unwrap(),
+        b"2\n"
+    );
+    invoke("terminal.session.close", json!({"session_id":sid}));
+    s.finish(id);
+}

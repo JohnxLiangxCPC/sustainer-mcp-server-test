@@ -66,6 +66,17 @@ impl Tool for Files {
         }
         let name = args["name"].as_str().unwrap_or_default();
         let data = match op {
+            Op::ProjectCreate => {
+                let path = args["path"].as_str().ok_or(ToolError::InvalidArguments)?;
+                let text = args["text"].as_str().ok_or(ToolError::InvalidArguments)?;
+                let parents = args["create_parents"].as_bool().unwrap_or(false);
+                let (dir, name) = paths::parent(root, path, parents)?;
+                if ctx.cancelled() {
+                    return Err(ToolError::Cancelled);
+                }
+                write(dir.create(name)?, text.as_bytes())?;
+                json!({"bytes":text.len(),"sha256":text::digest(text)})
+            }
             Op::Create | Op::Edit => {
                 let text = args["text"].as_str().ok_or(ToolError::InvalidArguments)?;
                 let file = if op == Op::Create {

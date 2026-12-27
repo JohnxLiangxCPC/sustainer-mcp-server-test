@@ -131,6 +131,7 @@ pub fn line(device: &str, level: Level, r: &Record, now: OffsetDateTime) -> Resu
                     | "common.desktop.ui.action"
                     | "common.desktop.actions.execute"
                     | "common.filesystem.file.read"
+                    | "common.filesystem.project.create_file"
                     | "common.filesystem.file.create"
                     | "common.filesystem.file.edit"
                     | "common.filesystem.file.copy"

@@ -294,6 +294,13 @@ impl Policy {
             Request::Operation(op, args) if op.workspace() => {
                 let root = self.workspace.as_ref().ok_or(PathDenied)?;
                 root.verify()?;
+                if op == mcp_registry::Operation::ProjectCreate {
+                    // Validate every component before creating even the first directory.
+                    let path = args["path"].as_str().ok_or(PathDenied)?;
+                    for name in path.split('/') {
+                        workspace::validate(name)?;
+                    }
+                }
                 for key in ["name", "destination"] {
                     if let Some(name) = args[key].as_str() {
                         workspace::validate(name)?;

@@ -235,6 +235,7 @@ fn label(name: &str) -> &'static str {
             Tree => "查看目錄樹",
             ReadLines => "分行讀取文字",
             TextSearch => "跨檔搜尋文字",
+            ProjectCreate => "建立專案文字檔",
             Replace => "預覽或替換指定文字",
             Info => "檢視檔案資訊",
             UploadBegin => "開始上傳",

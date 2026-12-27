@@ -78,3 +78,19 @@ echo 'Protected identity, date and storage simulations verified.'
 
 cargo test --locked -p sustainer-mcp-server --features settings --bin sustainer-settings
 echo 'Settings editor round trip and protected file rejection verified.'
+
+# Exercise the release process over real stdio with a disposable two-file Python fixture.
+sudo install -d -o "$(id -un)" -g "$group" -m 0700 "$root/project"
+sed -e 's/^functions = .*/functions = ["filesystem.project.create_file", "filesystem.file.read_lines", "filesystem.file.replace", "terminal.session.create", "terminal.directory.set", "terminal.command.execute", "terminal.session.close", "transfer.download.chunk"]/' "$root/config.toml" | sudo tee "$root/python.toml" >/dev/null
+sudo tee -a "$root/python.toml" >/dev/null <<TOML
+workspace_root = '$root/project'
+isolated_terminal = true
+[modules.common.terminal_shells]
+sh = '/usr/bin/dash'
+TOML
+sudo chmod 0644 "$root/python.toml"
+SUSTAINER_TEST_CONFIG="$root/python.toml" cargo test --release --locked -p sustainer-mcp-server --test workstation deployed_python_project -- --ignored
+test "$(cat "$root/project/smoke/count.txt")" = '2'
+test "$before" = "$(stat -Lc '%d:%i' "$root/logs")"
+if sudo grep -qF 'parts.refs' "$root"/logs/*.log; then exit 1; fi
+echo 'Python red, preview, edit, green and download verified over release stdio.'

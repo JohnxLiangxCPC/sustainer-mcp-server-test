@@ -668,3 +668,77 @@ async fn project_tools_require_individual_grants_and_share_workspace_claims() {
         assert!(read.conflicts(writer));
     }
 }
+
+#[tokio::test]
+async fn project_create_is_separate_bounded_and_never_replaces() {
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("input");
+    cfg.modules.common.workspace_root = Some(root.clone());
+    cfg.modules.common.functions = vec!["filesystem.file.create".into()];
+    let tool = "common__filesystem__project__create_file";
+    let (mut c, id) = start(&cfg, &r).await;
+    assert_eq!(
+        c.call(tool, json!({"task_id":id})).await["error"]["code"],
+        -32601
+    );
+    cfg.modules.common.functions = vec!["filesystem.project.create_file".into()];
+    let (mut c, id) = start(&cfg, &r).await;
+    let path = "pkg/src/main.py";
+    let mut args = json!({"task_id":id,"path":path,"text":"測試"});
+    assert_eq!(
+        c.call(tool, args.clone()).await["result"]["structuredContent"]["code"],
+        "PATH_DENIED"
+    );
+    args["create_parents"] = json!(true);
+    for bad in [
+        "pkg/../x",
+        "pkg/aux.txt",
+        "pkg/src/.env",
+        "pkg//x",
+        "pkg/logs:stream",
+    ] {
+        args["path"] = json!(bad);
+        assert_eq!(
+            c.call(tool, args.clone()).await["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+    }
+    assert!(!root.join("pkg").exists());
+    args["path"] = json!(path);
+    args["text"] = json!("測".repeat(21846));
+    assert_eq!(c.call(tool, args.clone()).await["error"]["code"], -32602);
+    assert!(!root.join("pkg").exists());
+    args["text"] = json!("測試");
+    let saved = call(&mut c, &id, Operation::ProjectCreate, args.clone()).await;
+    assert_eq!(saved["bytes"], 6);
+    args["text"] = json!("replacement");
+    assert_eq!(
+        c.call(tool, args.clone()).await["result"]["structuredContent"]["code"],
+        "PATH_DENIED"
+    );
+    assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "測試");
+    let empty = call(
+        &mut c,
+        &id,
+        Operation::ProjectCreate,
+        json!({"path":"pkg/empty","text":""}),
+    )
+    .await;
+    assert_eq!(
+        empty["sha256"],
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&cfg.logging.directory, root.join("alias")).unwrap();
+        args["path"] = json!("alias/x");
+        assert_eq!(
+            c.call(tool, args).await["result"]["structuredContent"]["code"],
+            "PATH_DENIED"
+        );
+        assert!(!cfg.logging.directory.join("x").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod python;
