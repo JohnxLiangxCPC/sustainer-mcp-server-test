@@ -118,6 +118,30 @@ fn disabled_forged_owner_and_extra_arguments_do_not_invoke_handlers() {
     }
 }
 #[test]
+fn failed_completion_observation_is_retried_then_retired() {
+    let (r, log, _) = router(false, None);
+    let owner = Uuid::new_v4();
+    let args = create(&r, owner);
+    *log.fail.lock().unwrap() = Some(Event::TaskState);
+    let reply = r.call(owner, "task_finish", &args);
+    assert!(reply.result.is_ok() && reply.audit_failed);
+    assert_eq!(r.tick(), Err(ToolError::AuditUnavailable));
+    *log.fail.lock().unwrap() = None;
+    r.tick().unwrap();
+    r.tick().unwrap();
+    assert!(r.call(owner, "task_finish", &args).result.is_ok());
+    let events = log.events.lock().unwrap();
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|(_, r)| {
+            r.event == Event::TaskState && r.status == Some(mcp_logging::Status::Completed)
+        })
+        .collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].1.task_id.unwrap().to_string(), args["task_id"]);
+}
+
+#[test]
 fn audit_failure_stops_dispatch_and_terminal_failure_preserves_result() {
     let (r, log, calls) = router(true, None);
     let owner = Uuid::new_v4();

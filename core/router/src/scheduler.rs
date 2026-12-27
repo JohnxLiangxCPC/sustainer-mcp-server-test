@@ -25,7 +25,7 @@ pub enum State {
     Failed,
 }
 impl State {
-    fn terminal(self) -> bool {
+    pub(crate) fn terminal(self) -> bool {
         matches!(
             self,
             Self::Completed | Self::Cancelled | Self::Expired | Self::Failed
@@ -102,8 +102,20 @@ impl Task {
     }
 }
 
+// Retention needs only the immutable result, never a context or lock storage.
+struct Outcome {
+    owner: Uuid,
+    state: State,
+    reason: Option<ToolError>,
+    requeues: u64,
+}
+
 pub struct Scheduler {
     tasks: HashMap<Uuid, Task>,
+    history: HashMap<Uuid, Outcome>,
+    // Completions are appended under the scheduler lock in time order.
+    ended: VecDeque<(Instant, Uuid)>,
+    unreported: usize,
     queue: VecDeque<Uuid>,
     slots: Vec<Uuid>,
     limit: usize,
@@ -119,6 +131,9 @@ impl Scheduler {
     pub fn new(cfg: &Settings) -> Self {
         Self {
             tasks: HashMap::new(),
+            history: HashMap::new(),
+            ended: VecDeque::new(),
+            unreported: 0,
             queue: VecDeque::new(),
             slots: Vec::new(),
             limit: cfg.max_concurrent_tasks,
@@ -133,7 +148,15 @@ impl Scheduler {
 
     /// All deadline evaluation and promotion happens under the same router lock.
     pub fn tick(&mut self, now: Instant) {
-        self.tasks.retain(|_, task| {
+        while let Some(&(ended, id)) = self.ended.front() {
+            if now.saturating_duration_since(ended) < RETENTION {
+                break;
+            }
+            self.history.remove(&id);
+            self.ended.pop_front();
+        }
+        self.unreported = self.unreported.min(self.ended.len());
+        for task in self.tasks.values_mut() {
             let elapsed = now.saturating_duration_since(task.since);
             let expired = match task.state {
                 State::Queued => {
@@ -155,22 +178,32 @@ impl Scheduler {
                     self.manual |= elapsed >= CLEANUP;
                     false
                 }
-                _ => return elapsed < RETENTION,
+                _ => continue,
             };
             if expired {
                 task.stop(ToolError::Timeout, now);
                 self.timeouts += 1;
             }
-            true
-        });
+        }
         self.promote(now);
     }
 
     fn promote(&mut self, now: Instant) {
-        self.queue
-            .retain(|id| self.tasks.get(id).is_some_and(|t| t.state == State::Queued));
-        self.slots
-            .retain(|id| self.tasks.get(id).is_some_and(|t| !t.state.terminal()));
+        for (id, t) in self.tasks.extract_if(|_, t| t.state.terminal()) {
+            self.history.insert(
+                id,
+                Outcome {
+                    owner: t.owner,
+                    state: t.state,
+                    reason: t.reason,
+                    requeues: t.requeues,
+                },
+            );
+            self.ended.push_back((t.since, id));
+            self.unreported += 1;
+        }
+        self.queue.retain(|id| self.tasks.contains_key(id));
+        self.slots.retain(|id| self.tasks.contains_key(id));
         while !self.manual && self.slots.len() < self.limit {
             let Some(id) = self.queue.pop_front() else {
                 break;
@@ -218,24 +251,48 @@ impl Scheduler {
             .filter(|t| t.owner == owner)
             .ok_or(ToolError::InvalidArguments)
     }
-    pub fn status(&self, owner: Uuid, id: Uuid) -> Result<Snapshot> {
-        let t = self
+    pub(crate) fn check_owner(&self, owner: Uuid, id: Uuid) -> Result<()> {
+        let actual = self
             .tasks
             .get(&id)
-            .filter(|t| t.owner == owner)
-            .ok_or(ToolError::InvalidArguments)?;
+            .map(|t| t.owner)
+            .or_else(|| self.history.get(&id).map(|t| t.owner));
+        if actual == Some(owner) {
+            Ok(())
+        } else {
+            Err(ToolError::InvalidArguments)
+        }
+    }
+
+    pub fn status(&self, owner: Uuid, id: Uuid) -> Result<Snapshot> {
+        let (actual, state, reason, requeues) = if let Some(t) = self.tasks.get(&id) {
+            (t.owner, t.state, t.reason, t.requeues)
+        } else {
+            let t = self.history.get(&id).ok_or(ToolError::InvalidArguments)?;
+            (t.owner, t.state, t.reason, t.requeues)
+        };
+        if actual != owner {
+            return Err(ToolError::InvalidArguments);
+        }
         Ok(Snapshot {
             task_id: id.to_string(),
-            state: t.state,
-            queue_position: self.queue.iter().position(|q| q == &id).map(|i| i + 1),
-            reason: t.reason.map(ToolError::code),
+            state,
+            queue_position: if state == State::Queued {
+                self.queue.iter().position(|q| q == &id).map(|i| i + 1)
+            } else {
+                None
+            },
+            reason: reason.map(ToolError::code),
             manual_review: self.manual,
-            requeues: t.requeues,
+            requeues,
         })
     }
 
     pub fn finish(&mut self, owner: Uuid, id: Uuid, now: Instant) -> Result<Snapshot> {
         self.tick(now);
+        if self.history.contains_key(&id) {
+            return self.status(owner, id);
+        }
         let t = self.owned(owner, id)?;
         match t.state {
             State::Ready => {
@@ -252,6 +309,9 @@ impl Scheduler {
 
     pub fn cancel(&mut self, owner: Uuid, id: Uuid, now: Instant) -> Result<Snapshot> {
         self.tick(now);
+        if self.history.contains_key(&id) {
+            return self.status(owner, id);
+        }
         self.owned(owner, id)?.stop(ToolError::Cancelled, now);
         self.promote(now);
         self.status(owner, id)
@@ -264,13 +324,13 @@ impl Scheduler {
     }
 
     pub fn ready(&mut self, owner: Uuid, id: Uuid) -> Result<()> {
-        let state = self.owned(owner, id)?.state;
+        self.check_owner(owner, id)?;
         if self.manual {
             return Err(ToolError::UnknownOutcome);
         }
-        match state {
-            State::Ready => Ok(()),
-            State::Running => Err(ToolError::TaskBusy),
+        match self.tasks.get(&id).map(|t| t.state) {
+            Some(State::Ready) => Ok(()),
+            Some(State::Running) => Err(ToolError::TaskBusy),
             _ => Err(ToolError::TaskNotReady),
         }
     }
@@ -409,6 +469,9 @@ impl Scheduler {
     /// Called only by the worker after the native operation has stopped.
     pub fn returned(&mut self, id: Uuid, fatal: Option<ToolError>, now: Instant) -> Result<()> {
         self.tick(now);
+        if self.history.contains_key(&id) {
+            return Err(ToolError::TaskNotReady);
+        }
         let t = self.tasks.get_mut(&id).ok_or(ToolError::InvalidArguments)?;
         if !matches!(t.state, State::Draining | State::Running) {
             return Err(ToolError::TaskNotReady);
@@ -448,7 +511,22 @@ impl Scheduler {
         self.manual
     }
     pub fn states(&self) -> impl Iterator<Item = (Uuid, State)> + '_ {
+        self.active_states()
+            .chain(self.history.iter().map(|(id, t)| (*id, t.state)))
+    }
+    fn active_states(&self) -> impl Iterator<Item = (Uuid, State)> + '_ {
         self.tasks.iter().map(|(id, t)| (*id, t.state))
+    }
+
+    // Include only the new suffix of completed tasks. The router acknowledges
+    // it under the same lock, after all state and metrics records succeed.
+    pub(crate) fn observations(&self) -> impl Iterator<Item = (Uuid, State)> + '_ {
+        let completed = self.ended.range(self.ended.len() - self.unreported..);
+        self.active_states()
+            .chain(completed.map(|&(_, id)| (id, self.history[&id].state)))
+    }
+    pub(crate) fn acknowledge(&mut self) {
+        self.unreported = 0;
     }
 }
 
@@ -605,6 +683,43 @@ mod tests {
         s.ready(owner, b).unwrap();
         s.tick(now + RETENTION);
         assert!(s.status(owner, a).is_err());
+    }
+
+    #[test]
+    fn history_retains_only_results_and_expires_without_refresh() {
+        let (mut s, owner, other, now) =
+            (scheduler(), Uuid::new_v4(), Uuid::new_v4(), Instant::now());
+        let a = id(s.create(owner, now).unwrap());
+        let completed = s.finish(owner, a, now).unwrap();
+        s.acknowledge();
+        let mut last = a;
+        for _ in 0..1024 {
+            last = id(s.create(owner, now + secs(2)).unwrap());
+            s.cancel(owner, last, now + secs(2)).unwrap();
+        }
+        assert!(s.tasks.is_empty());
+        assert_eq!(s.states().count(), 1025);
+        assert_eq!(s.observations().count(), 1024);
+        assert_eq!(s.status(other, a), Err(ToolError::InvalidArguments));
+        assert_eq!(
+            s.finish(other, last, now + secs(3)),
+            Err(ToolError::InvalidArguments)
+        );
+        assert_eq!(
+            s.cancel(other, a, now + secs(3)),
+            Err(ToolError::InvalidArguments)
+        );
+        assert_eq!(s.ready(owner, a), Err(ToolError::TaskNotReady));
+        assert_eq!(s.cancel(owner, a, now + secs(599)).unwrap(), completed);
+        s.tick(now + RETENTION);
+        assert!(s.status(owner, a).is_err());
+        let cancelled = s.finish(owner, last, now + RETENTION).unwrap();
+        assert_eq!(cancelled.state, State::Cancelled);
+        assert_eq!(cancelled.reason, Some(ToolError::Cancelled.code()));
+        assert_eq!(s.observations().count(), 1024);
+        s.tick(now + RETENTION + secs(2));
+        assert_eq!(s.observations().count(), 0);
+        assert!(s.ended.is_empty() && s.history.is_empty());
     }
 
     #[test]

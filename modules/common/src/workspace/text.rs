@@ -1,6 +1,7 @@
 //! Work on one bounded UTF-8 snapshot, preserving original line endings.
 use super::{paths::parent, read_bounded};
 use mcp_registry::{ToolError, Workspace};
+use memchr::{memchr_iter, memmem::Finder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Seek, sync::Arc};
@@ -54,6 +55,28 @@ pub(super) fn read_lines(root: Arc<dyn Workspace>, args: &Value) -> Result<Value
     Ok(json!({"text":page,"start_line":start,"line_count":count,"next_line":next,"sha256":sha}))
 }
 
+// The needle is nonempty UTF-8 without line separators. Search the bounded
+// snapshot once and skip the rest of each matched line, even for dense hits.
+// Only the matched lines need to be split. Keep str::lines' CRLF semantics.
+fn matching_lines<'a>(
+    mut rest: &'a str,
+    finder: &Finder<'_>,
+) -> impl Iterator<Item = (usize, &'a str, usize)> {
+    let mut number = 0;
+    std::iter::from_fn(move || {
+        let hit = finder.find(rest.as_bytes())?;
+        let prefix = &rest[..hit];
+        number += memchr_iter(b'\n', prefix.as_bytes()).count() + 1;
+        let start = prefix.rfind('\n').map_or(0, |i| i + 1);
+        let (line, tail) = match rest[start..].split_once('\n') {
+            Some((line, tail)) => (line.strip_suffix('\r').unwrap_or(line), tail),
+            None => (&rest[start..], ""),
+        };
+        rest = tail;
+        Some((number, line, hit - start))
+    })
+}
+
 pub(super) fn search(
     root: Arc<dyn Workspace>,
     args: &Value,
@@ -63,9 +86,10 @@ pub(super) fn search(
         .as_array()
         .ok_or(ToolError::InvalidArguments)?;
     let query = args["query"].as_str().ok_or(ToolError::InvalidArguments)?;
-    if query.contains(['\n', '\r']) {
+    if query.is_empty() || query.contains(['\n', '\r']) {
         return Err(ToolError::InvalidArguments);
     }
+    let finder = Finder::new(query);
     let mut remaining = args["limit"].as_u64().unwrap_or(32);
     let mut files = Vec::new();
     let mut truncated = false;
@@ -81,11 +105,10 @@ pub(super) fn search(
             continue;
         }
         let mut matches = Vec::new();
-        for (i, line) in text.lines().enumerate() {
-            if i % 256 == 0 && ctx.cancelled() {
+        for (number, line, at) in matching_lines(&text, &finder) {
+            if ctx.cancelled() {
                 return Err(ToolError::Cancelled);
             }
-            let Some(at) = line.find(query) else { continue };
             if remaining == 0 {
                 truncated = true;
                 break;
@@ -98,7 +121,7 @@ pub(super) fn search(
                 .char_indices()
                 .nth(80)
                 .map_or(line.len(), |v| at + query.len() + v.0);
-            matches.push(json!({"line":i+1,"column":before.chars().count()+1,
+            matches.push(json!({"line":number,"column":before.chars().count()+1,
                 "snippet":&line[start..end],"clipped":start>0||end<line.len()}));
         }
         if !matches.is_empty() {
@@ -161,4 +184,34 @@ pub(super) fn replace(
     Ok(
         json!({"applied":!dry_run,"previous_sha256":previous,"sha256":sha,"line":line,"column":column,"bytes":text.len()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_and_dense_hits_match_line_by_line_search() {
+        let samples = ["", "💡", "一💡一", "aaaa", "end\r", " middle\rword "];
+        for a in samples {
+            for b in samples {
+                for ending in ["", "\n", "\r\n", "\r"] {
+                    let text = format!("\n{a}\r\n\n{b}\n{b}{a}{ending}");
+                    for query in ["💡", "一💡", "aa", "word", "end", " ", "missing"] {
+                        let reference: Vec<_> = text
+                            .lines()
+                            .enumerate()
+                            .filter_map(|(i, line)| line.find(query).map(|at| (i + 1, line, at)))
+                            .collect();
+                        let finder = Finder::new(query);
+                        assert_eq!(
+                            matching_lines(&text, &finder).collect::<Vec<_>>(),
+                            reference,
+                            "{text:?}, {query:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

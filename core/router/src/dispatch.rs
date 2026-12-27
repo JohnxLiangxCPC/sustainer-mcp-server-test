@@ -137,7 +137,7 @@ impl Router {
                 .ok_or(ToolError::InvalidArguments)?;
             let mut rt = self.runtime.lock().unwrap();
             rt.scheduler.tick(Instant::now());
-            rt.scheduler.status(owner, id)?;
+            rt.scheduler.check_owner(owner, id)?;
             r.task_id = Some(id);
             return Ok(Operation::Manage(key, Some(id)));
         }
@@ -299,18 +299,20 @@ impl Router {
         r: &mut Record,
         control: &CallControl,
     ) -> Result<Output> {
-        let now = Instant::now();
         match op {
             Operation::Manage(name, id) => {
                 let mut rt = self.runtime.lock().unwrap();
                 if rt.disconnected.contains(&owner) || control.cancelled.load(Ordering::Acquire) {
                     return Err(ToolError::Cancelled);
                 }
+                let now = Instant::now();
                 let s = &mut rt.scheduler;
-                s.tick(now);
                 let snapshot = match (name, id) {
                     ("task_create", None) => s.create(owner, now)?,
-                    ("task_status", Some(id)) => s.status(owner, id)?,
+                    ("task_status", Some(id)) => {
+                        s.tick(now);
+                        s.status(owner, id)?
+                    }
                     ("task_finish", Some(id)) => s.finish(owner, id, now)?,
                     ("task_cancel", Some(id)) => s.cancel(owner, id, now)?,
                     _ => return Err(ToolError::InvalidArguments),
@@ -360,9 +362,12 @@ impl Router {
 
     fn observe(&self, r: Record) -> Result<()> {
         let mut rt = self.runtime.lock().unwrap();
-        let states: HashMap<_, _> = rt.scheduler.states().collect();
+        let mut states = HashMap::new();
         let mut changed = false;
-        for (&id, &state) in &states {
+        for (id, state) in rt.scheduler.observations() {
+            if !state.terminal() {
+                states.insert(id, state);
+            }
             if rt.reported.get(&id) == Some(&state) {
                 continue;
             }
@@ -402,6 +407,7 @@ impl Router {
                 },
             )?;
         }
+        rt.scheduler.acknowledge();
         rt.reported = states;
         Ok(())
     }

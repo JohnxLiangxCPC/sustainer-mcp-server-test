@@ -127,6 +127,37 @@ fn deployed_file_read_and_recovery() {
     s.finish(id);
 }
 
+#[test]
+#[ignore = "requires the isolated protected single-slot read fixture"]
+fn deployed_task_stress() {
+    let mut s = Session::start();
+    let start = std::time::Instant::now();
+    let mut first = None;
+    let mut elapsed = Vec::new();
+    for _ in 0..256 {
+        let cycle = std::time::Instant::now();
+        let id = s.create();
+        first.get_or_insert_with(|| id.clone());
+        let args = json!({"task_id":id});
+        let status = s.call("task_status", args.clone());
+        assert_eq!(status["structuredContent"]["state"], "ready");
+        let read = s.call(READ, json!({"task_id":id,"path":"bom.txt"}));
+        assert_eq!(read["structuredContent"]["text"], "R1,10k");
+        let done = s.call("task_finish", args);
+        assert_eq!(done["structuredContent"]["state"], "completed");
+        elapsed.push(cycle.elapsed());
+    }
+    let wall = start.elapsed();
+    elapsed.sort_unstable();
+    println!(
+        "DEPLOYED calls=1024 seconds={:.4} calls_s={:.1} cycle_p95_us={}",
+        wall.as_secs_f64(),
+        1024.0 / wall.as_secs_f64(),
+        elapsed[243].as_micros()
+    );
+    s.finish(first.unwrap());
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires an isolated interactive Windows session displaying the acceptance pattern"]

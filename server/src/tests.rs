@@ -48,7 +48,7 @@ impl Client {
         self.rpc("tools/call", json!({"name":name,"arguments":args}))
             .await
     }
-    async fn connect(router: Router, log: Arc<TestLog>) -> Self {
+    async fn connect(router: Router, log: Arc<dyn Journal>) -> Self {
         let (client, server) = tokio::io::duplex(8192);
         let (input, output) = tokio::io::split(server);
         tokio::spawn(serve(Arc::new(router), log, input, output));
@@ -329,3 +329,4 @@ mod automation;
 mod build;
 
 mod concurrency;
+mod stress;

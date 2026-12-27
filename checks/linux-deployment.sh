@@ -94,3 +94,14 @@ test "$(cat "$root/project/smoke/count.txt")" = '2'
 test "$before" = "$(stat -Lc '%d:%i' "$root/logs")"
 if sudo grep -qF 'parts.refs' "$root"/logs/*.log; then exit 1; fi
 echo 'Python red, preview, edit, green and download verified over release stdio.'
+
+# Run bounded workloads over in-memory MCP and a separate real read-only deployment.
+cargo test --release --locked -p sustainer-mcp-server --bin sustainer-mcp-server stress_ -- --ignored --nocapture --test-threads=1
+count_terminals() {
+    sudo grep -Fc '"event":"TERMINAL"' "$root/logs/audit.log"
+}
+prior=$(count_terminals)
+SUSTAINER_TEST_CONFIG="$root/config.toml" cargo test --release --locked -p sustainer-mcp-server --test workstation deployed_task_stress -- --ignored --nocapture
+test "$(( $(count_terminals) - prior ))" = 1025
+test "$before" = "$(stat -Lc '%d:%i' "$root/logs")"
+echo 'Protected stress verified 1025 terminal audit records and the same log directory.'
