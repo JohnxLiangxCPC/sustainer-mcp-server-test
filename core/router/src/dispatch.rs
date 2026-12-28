@@ -113,6 +113,14 @@ impl Router {
             .map_err(|_| ToolError::AuditUnavailable)
     }
 
+    pub fn input_schema(&self, spec: &mcp_registry::ToolSpec) -> Value {
+        let mut schema = spec.input_schema();
+        if let Some((key, choices)) = self.policy.choices(spec.input) {
+            schema["properties"][key]["enum"] = serde_json::json!(choices);
+        }
+        schema
+    }
+
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.policy
             .candidates()

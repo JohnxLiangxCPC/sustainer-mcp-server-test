@@ -37,9 +37,12 @@ async fn develop_bom_review() {
         TextSearch,
         ReadLines,
         Replace,
+        ApplyChanges,
         SessionCreate,
         SetDir,
         Execute,
+        Async,
+        Output,
         SessionClose,
         Digest,
         Download,
@@ -48,11 +51,14 @@ async fn develop_bom_review() {
     .into();
     let (mut c, id) = start(&cfg, &r).await;
     let src = fs::read_to_string(source.join("app/bom_review/core.py")).unwrap();
+    let mut readme_rev = Value::Null;
     for name in SOURCES {
         let mut body = fs::read_to_string(source.join(name)).unwrap();
         if *name == "app/bom_review/core.py" {
             // Reproduce the initial CSV reader before the BOM regression fix.
             body = body.replacen("utf-8-sig", "utf-8", 1);
+        } else if *name == "README.md" {
+            body = body.replacen("UTF-8", "ASCII", 1);
         }
         let saved = call(
             &mut c,
@@ -62,6 +68,9 @@ async fn develop_bom_review() {
         )
         .await;
         assert_eq!(saved["bytes"], body.len());
+        if *name == "README.md" {
+            readme_rev = saved["sha256"].clone();
+        }
     }
     let tree = call(&mut c, &id, Tree, json!({"path":"bom-review","depth":4})).await;
     assert_eq!(
@@ -73,7 +82,18 @@ async fn develop_bom_review() {
             .count(),
         SOURCES.len()
     );
-    let sid = call(&mut c, &id, SessionCreate, json!({"shell":"sh"})).await["session_id"].clone();
+    let discovery = c.rpc("tools/list", json!({})).await;
+    let create = discovery["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "common__terminal__session__create")
+        .unwrap();
+    let shells = &create["inputSchema"]["properties"]["shell"]["enum"];
+    assert_eq!(shells, &json!(["sh"]));
+    assert!(!discovery.to_string().contains("/usr/bin"));
+    let sid =
+        call(&mut c, &id, SessionCreate, json!({"shell":shells[0]})).await["session_id"].clone();
     call(
         &mut c,
         &id,
@@ -88,7 +108,22 @@ async fn develop_bom_review() {
         version["stdout"]
     );
     let suite = "python3 -B -m unittest discover -s tests -v";
-    let failed = execute(&mut c, &id, &sid, suite, 1).await;
+    let failed = call(
+        &mut c,
+        &id,
+        Execute,
+        json!({"session_id":sid,"command":suite,"test_format":"unittest"}),
+    )
+    .await;
+    assert_eq!(failed["exit_code"], 1);
+    assert_eq!(failed["test_report"]["status"], "failed");
+    assert_eq!(failed["test_report"]["errors"], 1);
+    assert!(
+        failed["test_report"]["failure_names"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("test_utf8_bom")
+    );
     let errors = failed["stderr"].as_str().unwrap();
     assert!(
         errors.contains("test_utf8_bom") && errors.contains("FAILED"),
@@ -112,23 +147,58 @@ async fn develop_bom_review() {
     )
     .await;
     assert!(read["text"].as_str().unwrap().contains("utf-8"));
-    let mut patch =
-        json!({"path":CORE,"expected_sha256":rev,"old_text":"utf-8","new_text":"utf-8-sig"});
-    let preview = call(&mut c, &id, Replace, patch.clone()).await;
+    let mut patch = json!({"changes":[
+        {"path":CORE,"expected_sha256":rev,"old_text":"utf-8","new_text":"utf-8-sig"},
+        {"path":"bom-review/README.md","expected_sha256":readme_rev,"old_text":"ASCII","new_text":"UTF-8"}
+    ]});
+    let preview = call(&mut c, &id, ApplyChanges, patch.clone()).await;
     assert_eq!(preview["applied"], false);
     patch["dry_run"] = json!(false);
-    let saved = call(&mut c, &id, Replace, patch).await;
-    assert_eq!(saved["sha256"], preview["sha256"]);
+    let saved = call(&mut c, &id, ApplyChanges, patch).await;
     assert_eq!(saved["applied"], true);
+    for i in 0..2 {
+        assert_eq!(
+            saved["changes"][i]["sha256"],
+            preview["changes"][i]["sha256"]
+        );
+    }
+    let readme = call(
+        &mut c,
+        &id,
+        ReadLines,
+        json!({"path":"bom-review/README.md","expected_sha256":saved["changes"][1]["sha256"]}),
+    )
+    .await;
+    assert_eq!(
+        readme["text"],
+        fs::read_to_string(source.join("README.md")).unwrap()
+    );
     let fixed = call(
         &mut c,
         &id,
         ReadLines,
-        json!({"path":CORE,"expected_sha256":saved["sha256"]}),
+        json!({"path":CORE,"expected_sha256":saved["changes"][0]["sha256"]}),
     )
     .await;
     assert_eq!(fixed["text"], src);
-    let green = execute(&mut c, &id, &sid, suite, 0).await;
+    let run = call(
+        &mut c,
+        &id,
+        Async,
+        json!({"session_id":sid,"command":suite}),
+    )
+    .await;
+    let green = call(
+        &mut c,
+        &id,
+        Output,
+        json!({"session_id":sid,"operation_id":run["operation_id"],"wait_ms":4000,"test_format":"unittest"}),
+    )
+    .await;
+    assert_eq!(green["exit_code"], 0, "{green}");
+    assert_eq!(green["truncated"], false);
+    assert_eq!(green["test_report"]["status"], "passed");
+    assert_eq!(green["test_report"]["ran"], 12);
     println!(
         "After MCP preview and edit at line {line}: {}",
         green["stderr"].as_str().unwrap()

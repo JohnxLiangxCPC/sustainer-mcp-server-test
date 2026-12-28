@@ -361,6 +361,19 @@ async fn command_profiles_are_exact_and_headless() {
     let id =
         c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();
     let tool = "common__system__command__run";
+    let list = c.rpc("tools/list", json!({})).await;
+    let spec = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == tool)
+        .unwrap();
+    assert_eq!(
+        spec["inputSchema"]["properties"]["profile"]["enum"],
+        json!(["version"])
+    );
+    assert!(!list.to_string().contains("example-value"));
+    assert!(!list.to_string().contains("/usr/bin"));
     let denied = c
         .call(tool, json!({"task_id":id,"profile":"unknown"}))
         .await;

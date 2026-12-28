@@ -220,6 +220,11 @@ fn validate(s: &str) -> Result<Config> {
             continue;
         }
         let Some(op) = operation(name) else { continue };
+        if op == Operation::ApplyChanges
+            && !c.functions.iter().any(|f| f == "filesystem.file.replace")
+        {
+            return Err("批次修改需同時啟用 filesystem.file.replace".into());
+        }
         if op.workspace() && c.workspace_root.is_none() {
             return Err("請先在「路徑與隔離」指定工作區".into());
         }
@@ -484,7 +489,7 @@ args = ["--example"]
     fn edit_reopen_preserves_comments_and_unrelated_profiles() {
         let (_d, p) = fixture();
         let mut e = Editor::load(&p).unwrap();
-        assert_eq!(tools().count(), 53);
+        assert_eq!(tools().count(), 54);
         e.draft.device = "office-2".into();
         e.draft.backend = "none".into();
         e.draft.limits[0] = "3".into();

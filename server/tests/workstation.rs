@@ -214,9 +214,12 @@ fn deployed_python_project() {
         "terminal.directory.set",
         json!({"session_id":sid,"path":"smoke"}),
     );
-    let test = json!({"session_id":sid,"command":"python3 -B -m unittest -v"});
+    let test =
+        json!({"session_id":sid,"command":"python3 -B -m unittest -v","test_format":"unittest"});
     let red = invoke("terminal.command.execute", test.clone());
     assert_eq!(red["exit_code"], 1);
+    assert_eq!(red["test_report"]["status"], "failed");
+    assert_eq!(red["test_report"]["failures"], 1);
     assert!(red["stderr"].as_str().unwrap().contains("AssertionError"));
     let current = invoke("filesystem.file.read_lines", json!({"path":path}));
     assert_eq!(initial["sha256"], current["sha256"]);
@@ -230,6 +233,8 @@ fn deployed_python_project() {
     assert_eq!(updated["sha256"], preview["sha256"]);
     let green = invoke("terminal.command.execute", test);
     assert_eq!(green["exit_code"], 0);
+    assert_eq!(green["test_report"]["status"], "passed");
+    assert_eq!(green["test_report"]["ran"], 1);
     assert!(green["stderr"].as_str().unwrap().contains("Ran 1 test"));
     let run = invoke(
         "terminal.command.execute",

@@ -124,7 +124,7 @@ impl ServerHandler for Service {
             let mut tool = Tool::new(
                 spec.name(),
                 spec.description,
-                spec.input_schema().as_object().unwrap().clone(),
+                self.router.input_schema(spec).as_object().unwrap().clone(),
             )
             .with_annotations(
                 ToolAnnotations::default()

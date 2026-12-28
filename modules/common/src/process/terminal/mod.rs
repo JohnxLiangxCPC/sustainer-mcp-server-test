@@ -1,4 +1,5 @@
 //! Task-owned, opt-in command shells. The OS account is the security boundary.
+mod report;
 mod wire;
 use super::*;
 use Operation as Op;
@@ -26,6 +27,7 @@ struct Job {
     id: Uuid,
     stop: AtomicBool,
     progress: Mutex<Progress>,
+    finished: std::sync::Condvar,
 }
 impl Job {
     fn append(&self, index: usize, data: &[u8]) {
@@ -33,6 +35,26 @@ impl Job {
         let n = data.len().min(LIMIT - p.streams[index].len());
         p.streams[index].extend_from_slice(&data[..n]);
         p.truncated |= n < data.len();
+    }
+    fn wait(&self, ctx: &TaskContext, ms: u64) -> Result<(), ToolError> {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut progress = self.progress.lock().unwrap();
+        while progress.result.is_none() {
+            if ctx.cancelled() {
+                return Err(Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            // Task cancellation has no condvar. Recheck it even for a silent child.
+            progress = self
+                .finished
+                .wait_timeout(progress, left.min(Duration::from_millis(50)))
+                .unwrap()
+                .0;
+        }
+        Ok(())
     }
     fn snapshot(&self, output: bool) -> Value {
         let p = self.progress.lock().unwrap();
@@ -98,6 +120,7 @@ impl Session {
             id: Uuid::new_v4(),
             stop: AtomicBool::new(false),
             progress: Default::default(),
+            finished: Default::default(),
         });
         let work = job.clone();
         let name = self.name.clone();
@@ -109,6 +132,7 @@ impl Session {
                     let result = shell.run(&name, &script, &work, deadline);
                     let shell = result.is_ok().then_some(shell);
                     work.progress.lock().unwrap().result = Some(result);
+                    work.finished.notify_all();
                     shell
                 })
                 .map_err(|_| ProgramFailed)?,
@@ -178,12 +202,18 @@ impl Tool for Terminal {
         ctx: &TaskContext,
         validated: ValidatedArgs,
     ) -> Result<ToolOutput, ToolError> {
-        if !matches!(&validated,ValidatedArgs::Terminal{op,..} if self.0.input==Input::Operation(*op))
-        {
+        let ValidatedArgs::Terminal { op, args, .. } = &validated else {
+            return Err(InvalidArguments);
+        };
+        if self.0.input != Input::Operation(*op) {
             return Err(InvalidArguments);
         }
-        ctx.with_state(|sessions| execute(ctx, validated, sessions))
-            .map(ToolOutput::Data)
+        let format = args.get("test_format").cloned();
+        let mut result = ctx.with_state(|sessions| execute(ctx, validated, sessions))?;
+        if let Some(Value::String(format)) = format {
+            result["test_report"] = report::summarize(&format, &result);
+        }
+        Ok(ToolOutput::Data(result))
     }
 }
 
@@ -290,6 +320,9 @@ fn execute(
                 .filter(|j| j.id == op_id)
                 .ok_or(PathDenied)?
                 .clone();
+            if let Some(ms) = args["wait_ms"].as_u64() {
+                job.wait(ctx, ms)?;
+            }
             if op == Op::Cancel {
                 job.stop.store(true, Ordering::Release);
                 if let Some(worker) = s.worker.take() {

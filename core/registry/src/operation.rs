@@ -16,6 +16,8 @@ enum Field {
     Format,
     Space,
     Batch,
+    TestFormat,
+    Changes,
 }
 const UI_ACTIONS: &[&str] = &[
     "invoke",
@@ -44,6 +46,20 @@ impl Field {
             Self::UiAction => json!({"type":"string","enum":UI_ACTIONS}),
             Self::Space => {
                 json!({"type":"string","enum":["desktop_px","window_px","capture_px"],"default":"desktop_px"})
+            }
+            Self::TestFormat => {
+                json!({"type":"string","enum":["unittest","cargo"],"description":"Include test_report from standard text output. Check exit_code and truncation."})
+            }
+            Self::Changes => {
+                let mut item = json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
+                for &(key, kind, required) in Operation::Replace.fields() {
+                    if required {
+                        item["properties"][key] = kind.schema();
+                        item["required"].as_array_mut().unwrap().push(json!(key));
+                    }
+                }
+                item["properties"]["old_text"]["minLength"] = json!(1);
+                json!({"type":"array","minItems":1,"maxItems":32,"items":item})
             }
             Self::Batch => {
                 let variants=STEPS.iter().map(|&(name,op)|{
@@ -80,6 +96,18 @@ impl Field {
             }),
             Self::UiAction => v.as_str().is_some_and(|s| UI_ACTIONS.contains(&s)),
             Self::Space => matches!(v.as_str(), Some("desktop_px" | "window_px" | "capture_px")),
+            Self::TestFormat => matches!(v.as_str(), Some("unittest" | "cargo")),
+            Self::Changes => v.as_array().is_some_and(|edits| {
+                (1..=32).contains(&edits.len())
+                    && edits.iter().enumerate().all(|(i, e)| {
+                        Operation::Replace.accepts(e)
+                            && e.get("task_id").is_none()
+                            && e.get("dry_run").is_none()
+                            && e["old_text"] != ""
+                            && e["old_text"] != e["new_text"]
+                            && !edits[..i].iter().any(|prev| prev["path"] == e["path"])
+                    })
+            }),
             Self::Batch => v.as_array().is_some_and(|steps| {
                 (1..=20).contains(&steps.len())
                     && steps
@@ -136,10 +164,10 @@ operations! {
     SessionCreate,"terminal.session.create","Open a task-owned shell in the workspace using a configured shell name.",true,&[("shell",Field::Text(32),true)];
     SessionList,"terminal.session.list","List only this task’s shell sessions and current operation IDs.",false,&[];
     SessionClose,"terminal.session.close","Stop a shell, its active command and its managed processes.",true,&[("session_id",Field::Id,true)];
-    Execute,"terminal.command.execute","Run a command in a persistent shell and wait for bounded stdout, stderr and exit code.",true,&[("session_id",Field::Id,true),("command",Field::Text(16384),true),("timeout_secs",Field::Int(1,1800),false)];
+    Execute,"terminal.command.execute","Run a command in a persistent shell and wait for bounded stdout, stderr and exit code.",true,&[("session_id",Field::Id,true),("command",Field::Text(16384),true),("timeout_secs",Field::Int(1,1800),false),("test_format",Field::TestFormat,false)];
     Async,"terminal.command.execute_async","Run in the background. Poll the returned operation ID before reusing the shell.",true,&[("session_id",Field::Id,true),("command",Field::Text(16384),true),("timeout_secs",Field::Int(1,1800),false)];
-    Output,"terminal.command.output","Poll the latest bounded stdout and stderr for one operation.",false,&[("session_id",Field::Id,true),("operation_id",Field::Id,true)];
-    JobStatus,"terminal.command.status","Check whether the latest command has finished and inspect its exit code.",false,&[("session_id",Field::Id,true),("operation_id",Field::Id,true)];
+    Output,"terminal.command.output","Poll the latest bounded stdout and stderr for one operation. Optional wait_ms waits for completion without cancelling.",false,&[("session_id",Field::Id,true),("operation_id",Field::Id,true),("wait_ms",Field::Int(0,10000),false),("test_format",Field::TestFormat,false)];
+    JobStatus,"terminal.command.status","Check whether the latest command has finished and inspect its exit code. Optional wait_ms waits for completion without cancelling.",false,&[("session_id",Field::Id,true),("operation_id",Field::Id,true),("wait_ms",Field::Int(0,10000),false)];
     Cancel,"terminal.command.cancel","Cancel a running operation and terminate its shell to avoid reusing partial state.",true,&[("session_id",Field::Id,true),("operation_id",Field::Id,true)];
     GetDir,"terminal.directory.get","Get the live shell working directory.",false,&[("session_id",Field::Id,true)];
     SetDir,"terminal.directory.set","Enter an existing workspace directory. Use . for the workspace root.",true,&[("session_id",Field::Id,true),("path",Field::Text(1024),true)];
@@ -159,6 +187,7 @@ operations! {
     Tree,"filesystem.directory.tree","Inspect a bounded workspace tree. Omit path for the root. Depth defaults to 3, limit to 128. Narrow the subtree when truncated.",false,&[("path",Field::Text(1024),false),("depth",Field::Int(1,8),false),("limit",Field::Int(1,256),false)];
     ReadLines,"filesystem.file.read_lines","Read complete UTF-8 lines from a nested workspace file (1 MiB max). Start at line 1, default 100 lines, up to 64 KiB. Pass sha256 back as expected_sha256 to continue.",false,&[("path",Field::Text(1024),true),("start_line",Field::Int(1,1048577),false),("limit",Field::Int(1,500),false),("expected_sha256",Field::Sha256,false)];
     TextSearch,"filesystem.text.search","Find literal, case-sensitive text in 1–16 workspace UTF-8 files (1 MiB each). Returns the first hit per matching line, 1-based character columns and SHA-256 revisions.",false,&[("paths",Field::Paths,true),("query",Field::Text(256),true),("limit",Field::Int(1,100),false)];
+    ApplyChanges,"filesystem.project.apply_changes","Preview 1-32 distinct existing files, one exact replacement per file. All revisions are checked before writing. Set dry_run=false to commit. I/O interruptions may leave partial changes. Verify files before retrying.",true,&[("changes",Field::Changes,true),("dry_run",Field::Bool,false)];
     Replace,"filesystem.file.replace","Replace exactly one literal UTF-8 fragment in a workspace file. Pass its SHA-256 from read_lines or text.search. Preview by default. Set dry_run=false to commit. Reject missing or ambiguous matches.",true,&[("path",Field::Text(1024),true),("expected_sha256",Field::Sha256,true),("old_text",Field::Body,true),("new_text",Field::Body,true),("dry_run",Field::Bool,false)];
     Info,"filesystem.file.info","Get the byte length of a single regular workspace file.",false,&[("name",Field::Text(255),true)];
     Launch,"system.application.launch","Launch an approved application once. The application survives task completion.",true,&[("profile",Field::Text(64),true)];
@@ -253,6 +282,7 @@ impl Operation {
                     | Self::Search
                     | Self::Tree
                     | Self::ProjectCreate
+                    | Self::ApplyChanges
                     | Self::ReadLines
                     | Self::TextSearch
                     | Self::Replace
@@ -265,7 +295,7 @@ impl Operation {
     pub(super) fn extend(self, schema: &mut Value) {
         for &(key, kind, required) in self.fields() {
             schema["properties"][key] = kind.schema();
-            if self == Self::Replace && key == "dry_run" {
+            if matches!(self, Self::Replace | Self::ApplyChanges) && key == "dry_run" {
                 schema["properties"][key]["default"] = json!(true);
             }
             if self == Self::Replace && key == "old_text" {

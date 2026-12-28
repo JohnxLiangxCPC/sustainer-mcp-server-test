@@ -237,6 +237,7 @@ fn label(name: &str) -> &'static str {
             TextSearch => "跨檔搜尋文字",
             ProjectCreate => "建立專案文字檔",
             Replace => "預覽或替換指定文字",
+            ApplyChanges => "批次預覽或替換多檔文字",
             Info => "檢視檔案資訊",
             UploadBegin => "開始上傳",
             UploadChunk => "上傳檔案區塊",

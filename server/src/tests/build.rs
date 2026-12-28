@@ -231,7 +231,8 @@ async fn upload_build_execute_and_download() {
         &mut c,
         &id,
         "project/src/main.rs",
-        br#"fn main(){std::fs::write("artifact.bin",[0,1,2,255]).unwrap();}"#,
+        br#"fn main(){std::fs::write("artifact.bin",[0,1,2,255]).unwrap();}
+#[test] fn check(){assert_eq!(2+2,4);}"#,
     )
     .await;
     put(
@@ -273,15 +274,25 @@ edition = "2024"
     assert_eq!(a["stderr"], "err");
     let run=call(&mut c,&id,Async,json!({"session_id":sid,"command":"printf '%s' \"$TEST_LABEL\"; rustc src/main.rs -o demo && ./demo && cargo build --offline --quiet && cp target/debug/mcp_fixture dist.bin"})).await;
     let op = json!({"session_id":sid,"operation_id":run["operation_id"]});
-    for _ in 0..200 {
-        if call(&mut c, &id, JobStatus, op.clone()).await["state"] != "running" {
+    let mut wait = op.clone();
+    wait["wait_ms"] = json!(2000);
+    for _ in 0..5 {
+        if call(&mut c, &id, JobStatus, wait.clone()).await["state"] != "running" {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await
     }
     let out = call(&mut c, &id, Output, op).await;
     assert_eq!(out["exit_code"], 0, "{out}");
     assert_eq!(out["stdout"], "persisted");
+    let suite = call(
+        &mut c,
+        &id,
+        Execute,
+        json!({"session_id":sid,"command":"cargo test --offline","test_format":"cargo"}),
+    )
+    .await;
+    assert_eq!(suite["test_report"]["status"], "passed", "{suite}");
+    assert_eq!(suite["test_report"]["ran"], 1);
     let data = call(
         &mut c,
         &id,
@@ -359,6 +370,18 @@ async fn sessions_require_opt_in_and_stop_on_cancel_timeout_and_finish() {
     )
     .await;
     let op = json!({"session_id":session,"operation_id":run["operation_id"]});
+    let mut wait = op.clone();
+    wait["wait_ms"] = json!(10001);
+    wait["task_id"] = id.clone();
+    assert_eq!(
+        c.call("common__terminal__command__output", wait.clone())
+            .await["error"]["code"],
+        -32602
+    );
+    wait["wait_ms"] = json!(50);
+    let before = std::time::Instant::now();
+    assert_eq!(call(&mut c, &id, Output, wait).await["state"], "running");
+    assert!(before.elapsed() >= Duration::from_millis(45));
     for _ in 0..50 {
         if call(&mut c, &id, Output, op.clone()).await["stdout"] == "live" {
             break;
@@ -742,3 +765,96 @@ async fn project_create_is_separate_bounded_and_never_replaces() {
 
 #[cfg(target_os = "linux")]
 mod python;
+
+#[tokio::test]
+async fn project_batch_preflights_every_revision_and_requires_both_grants() {
+    use Operation::*;
+    let (tmp, mut cfg, r) = fixture();
+    let root = tmp.path().join("input");
+    cfg.modules.common.workspace_root = Some(root.clone());
+    cfg.modules.common.functions = vec!["filesystem.project.apply_changes".into()];
+    assert!(Router::new(&cfg, &r, Arc::new(TestLog::default())).is_err());
+    cfg.modules.common.functions = vec!["filesystem.file.replace".into()];
+    let (mut c, id) = start(&cfg, &r).await;
+    let tool = "common__filesystem__project__apply_changes";
+    assert_eq!(
+        c.call(tool, json!({"task_id":id})).await["error"]["code"],
+        -32601
+    );
+    cfg.modules.common.functions.extend([
+        "filesystem.project.apply_changes".into(),
+        "filesystem.project.create_file".into(),
+    ]);
+    let log = Arc::new(TestLog::default());
+    let mut c = Client::connect(Router::new(&cfg, &r, log.clone()).unwrap(), log.clone()).await;
+    let id =
+        c.call("task_create", json!({})).await["result"]["structuredContent"]["task_id"].clone();
+    let mut edits = vec![];
+    for i in 0..32 {
+        let path = format!("src/file{i}");
+        let file = call(
+            &mut c,
+            &id,
+            ProjectCreate,
+            json!({"path":path,"text":"before-private","create_parents":true}),
+        )
+        .await;
+        edits.push(json!({"path":path,"expected_sha256":file["sha256"],"old_text":"before-private","new_text":"新"}));
+    }
+    let mut request = json!({"task_id":id,"changes":edits});
+    let preview = call(&mut c, &id, ApplyChanges, request.clone()).await;
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 32);
+    request["dry_run"] = json!(false);
+    for (key, value, code) in [
+        ("path", "../outside", "PATH_DENIED"),
+        ("old_text", "missing", "EDIT_CONFLICT"),
+        ("expected_sha256", &"0".repeat(64), "TARGET_CHANGED"),
+    ] {
+        let mut bad = request.clone();
+        bad["changes"][31][key] = json!(value);
+        assert_eq!(
+            c.call(tool, bad).await["result"]["structuredContent"]["code"],
+            code
+        );
+    }
+    let mut invalid = edits[0].clone();
+    invalid["dry_run"] = json!(false);
+    let mut many = edits.clone();
+    many.push(edits[0].clone());
+    many[32]["path"] = json!("src/file32");
+    for edits in [
+        vec![],
+        many,
+        vec![invalid],
+        vec![edits[0].clone(), edits[0].clone()],
+    ] {
+        assert_eq!(
+            c.call(tool, json!({"task_id":id,"changes":edits})).await["error"]["code"],
+            -32602
+        );
+    }
+    for i in 0..32 {
+        assert_eq!(
+            std::fs::read_to_string(root.join(format!("src/file{i}"))).unwrap(),
+            "before-private"
+        );
+    }
+    let saved = call(&mut c, &id, ApplyChanges, request.clone()).await;
+    for i in 0..32 {
+        assert_eq!(
+            std::fs::read_to_string(root.join(format!("src/file{i}"))).unwrap(),
+            "新"
+        );
+        assert_eq!(
+            saved["changes"][i]["sha256"],
+            preview["changes"][i]["sha256"]
+        );
+    }
+    assert_eq!(
+        c.call(tool, request).await["result"]["structuredContent"]["code"],
+        "TARGET_CHANGED"
+    );
+    let records = format!("{:?}", log.0.lock().unwrap());
+    assert!(!records.contains("before-private") && !records.contains("src/file"));
+}

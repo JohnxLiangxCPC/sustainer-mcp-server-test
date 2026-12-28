@@ -120,6 +120,13 @@ impl Policy {
         if !c.enabled {
             return Ok(policy);
         }
+        if c.functions
+            .iter()
+            .any(|f| f == "filesystem.project.apply_changes")
+            && !c.functions.iter().any(|f| f == "filesystem.file.replace")
+        {
+            return Err(PathDenied);
+        }
         for name in &c.functions {
             let id = format!("common.{name}");
             let key = id.replace('.', "__");
@@ -254,6 +261,18 @@ impl Policy {
             .values()
             .chain(self.applications.values())
             .chain(self.shells.values())
+    }
+
+    /// Only names from the resolved policy may be advertised to the model.
+    pub fn choices(&self, input: Input) -> Option<(&'static str, Vec<&str>)> {
+        use mcp_registry::Operation::*;
+        let (key, profiles) = match input {
+            Input::Operation(SessionCreate) => ("shell", &self.shells),
+            Input::Operation(Run) => ("profile", &self.commands),
+            Input::Operation(Launch | Status) => ("profile", &self.applications),
+            _ => return None,
+        };
+        Some((key, profiles.keys().map(String::as_str).collect()))
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {

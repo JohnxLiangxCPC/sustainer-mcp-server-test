@@ -23,13 +23,16 @@ fn read_bounded(file: &mut File) -> Result<Vec<u8>, ToolError> {
     Ok(data)
 }
 fn write(mut file: File, data: &[u8]) -> Result<ToolOutput, ToolError> {
+    write_checked(&mut file, data)?;
+    Ok(ToolOutput::Data(json!({"bytes":data.len()})))
+}
+fn write_checked(file: &mut File, data: &[u8]) -> Result<(), ToolError> {
     // The verified handle is never reopened by name. Report an uncertain
     // outcome on any failure after the first write instead of replaying it.
     file.write_all(data)
         .and_then(|_| file.set_len(data.len() as u64))
         .and_then(|_| file.sync_all())
-        .map_err(|_| ToolError::UnknownOutcome)?;
-    Ok(ToolOutput::Data(json!({"bytes":data.len()})))
+        .map_err(|_| ToolError::UnknownOutcome)
 }
 
 struct Files(ToolSpec);
@@ -109,7 +112,7 @@ impl Tool for Files {
             }
             Op::ReadLines => text::read_lines(root, &args)?,
             Op::TextSearch => text::search(root, &args, ctx)?,
-            Op::Replace => text::replace(root, &args, ctx)?,
+            Op::Replace | Op::ApplyChanges => text::replace(root, &args, ctx)?,
             Op::Tree => tree::inspect(root, &args, ctx)?,
             Op::Info => {
                 let m = root

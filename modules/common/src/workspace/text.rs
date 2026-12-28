@@ -131,16 +131,17 @@ pub(super) fn search(
     Ok(json!({"files":files,"truncated":truncated}))
 }
 
-pub(super) fn replace(
-    root: Arc<dyn Workspace>,
-    args: &Value,
-    ctx: &mcp_registry::TaskContext,
-) -> Result<Value, ToolError> {
+struct Prepared {
+    file: File,
+    text: String,
+    result: Value,
+}
+
+fn prepare(root: Arc<dyn Workspace>, args: &Value, dry_run: bool) -> Result<Prepared, ToolError> {
     let required = |key: &str| args[key].as_str().ok_or(ToolError::InvalidArguments);
     let path = required("path")?;
     let old = required("old_text")?;
     let new = required("new_text")?;
-    let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     if old.is_empty() || old == new || args["expected_sha256"].as_str().is_none() {
         return Err(ToolError::InvalidArguments);
     }
@@ -174,16 +175,49 @@ pub(super) fn replace(
         + 1;
     text.replace_range(at..at + old.len(), new);
     let sha = digest(&text);
-    if !dry_run {
-        file.rewind().map_err(|_| ToolError::PathDenied)?;
+    file.rewind().map_err(|_| ToolError::PathDenied)?;
+    let result = json!({"applied":!dry_run,"previous_sha256":previous,"sha256":sha,"line":line,"column":column,"bytes":text.len()});
+    Ok(Prepared { file, text, result })
+}
+
+pub(super) fn replace(
+    root: Arc<dyn Workspace>,
+    args: &Value,
+    ctx: &mcp_registry::TaskContext,
+) -> Result<Value, ToolError> {
+    let dry_run = args["dry_run"].as_bool().unwrap_or(true);
+    let batch = args["changes"].as_array();
+    let changes = batch.map_or(std::slice::from_ref(args), Vec::as_slice);
+    // Pin every handle and hold every write lock through the entire batch.
+    // No destination is modified if even the final edit fails preflight.
+    let mut plan = Vec::with_capacity(changes.len());
+    for change in changes {
         if ctx.cancelled() {
             return Err(ToolError::Cancelled);
         }
-        super::write(file, text.as_bytes())?;
+        let mut edit = prepare(root.clone(), change, dry_run)?;
+        if batch.is_some() {
+            edit.result["path"] = change["path"].clone();
+        }
+        plan.push(edit);
     }
-    Ok(
-        json!({"applied":!dry_run,"previous_sha256":previous,"sha256":sha,"line":line,"column":column,"bytes":text.len()}),
-    )
+    if !dry_run {
+        for (index, edit) in plan.iter_mut().enumerate() {
+            if ctx.cancelled() {
+                return Err(if index == 0 {
+                    ToolError::Cancelled
+                } else {
+                    ToolError::UnknownOutcome
+                });
+            }
+            super::write_checked(&mut edit.file, edit.text.as_bytes())?;
+        }
+    }
+    let mut results = plan.into_iter().map(|e| e.result);
+    if batch.is_none() {
+        return results.next().ok_or(ToolError::InvalidArguments);
+    }
+    Ok(json!({"applied":!dry_run,"changes":results.collect::<Vec<_>>()}))
 }
 
 #[cfg(test)]
